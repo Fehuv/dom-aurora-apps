@@ -17,7 +17,7 @@ from .diagnostics import runtime_status
 from .hogp import CHARACTERISTIC, KEYS, ROOT, Profile, option, uuid
 
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 PAIR_SECONDS = 120
 BLUEZ = "org.bluez"
 DEVICE = BLUEZ + ".Device1"
@@ -161,6 +161,7 @@ class Controller:
         self.adapter = f"/org/bluez/{settings.adapter}"
         self.adapter_status = {}
         self.discovery_owned = False
+        self.incoming_agent_registered = False
         self.bus = None
         self.bluez_owner = None
         self.registered = False
@@ -336,6 +337,7 @@ class Controller:
         self.bus = None
         self.bluez_owner = None
         self.discovery_owned = False
+        self.incoming_agent_registered = False
         self.registered = False
         self.advertising = None
         self.advertisement = None
@@ -400,8 +402,9 @@ class Controller:
         self.registered = True
         self.log("GATT HID registered")
 
-    async def advertise(self, mode):
-        await self.stop_advertisement()
+    async def advertise(self, mode, reset=True):
+        if reset:
+            await self.stop_advertisement()
         ad = Advertisement(self, mode == "pair")
         self.advertisement = ad
         self.bus.export(ADV, ad)
@@ -445,6 +448,22 @@ class Controller:
         self.discovery_owned = False
         self.log("Aurora target discovery stopped")
 
+    async def close_incoming_agent(self):
+        if not self.incoming_agent_registered:
+            return
+        try:
+            await asyncio.wait_for(self.agent_manager.call_unregister_agent(AGENT), 5)
+        except DBusError as exc:
+            if exc.type != "org.bluez.Error.DoesNotExist":
+                self.reset_connection()
+                raise
+        except BaseException:
+            self.reset_connection()
+            raise
+        self.incoming_agent_registered = False
+        self.bus.unexport(AGENT)
+        self.log("Scoped incoming agent removed")
+
     async def stop_advertisement(self):
         await self.stop_discovery()
         if self.advertisement is not None:
@@ -463,6 +482,7 @@ class Controller:
         self.advertising = None
         self.deadline = 0
         self.pairing_mode = None
+        await self.close_incoming_agent()
 
     def require_target(self):
         if not self.settings.address:
@@ -471,16 +491,40 @@ class Controller:
     async def start_window(self, incoming=False):
         self.require_target()
         await self.connect()
-        if incoming and not (await self.props.call_get(ADAPTER, "Pairable")).value:
-            raise RuntimeError("Входящее сопряжение требует Pairable=true и штатного агента BlueZ")
         tv = await self.find_tv()
         if tv and tv.bonded:
             raise RuntimeError("Bond ТВ уже сохранён. Используйте переподключение")
         await self.register()
-        await self.advertise("pair")
-        self.deadline = asyncio.get_running_loop().time() + PAIR_SECONDS
-        self.pairing_mode = "incoming" if incoming else "outgoing"
-        if not incoming:
+        if incoming:
+            # Register a target-only agent BEFORE advertising. BlueZ may
+            # select its first agent as default, but never request default
+            # status or write global adapter settings from this application.
+            await self.stop_advertisement()
+            self.deadline = asyncio.get_running_loop().time() + PAIR_SECONDS
+            self.pairing_mode = "incoming"
+            peer = tv.path if tv else self.adapter + "/dev_" + self.settings.address.replace(":", "_")
+            self.bus.export(AGENT, Agent(self, peer))
+            try:
+                await asyncio.wait_for(self.agent_manager.call_register_agent(AGENT, "NoInputNoOutput"), 5)
+                self.incoming_agent_registered = True
+                self.log("Scoped incoming agent registered before advertising")
+                pairable = False
+                for _ in range(10):
+                    pairable = (await self.props.call_get(ADAPTER, "Pairable")).value
+                    if pairable:
+                        break
+                    await asyncio.sleep(.2)
+                self.log(f"Incoming preflight Pairable={pairable}")
+                if not pairable:
+                    raise RuntimeError("BlueZ не разрешил входящее сопряжение; системные настройки не изменены")
+                await self.advertise("pair", reset=False)
+            except BaseException:
+                self.reset_connection()
+                raise
+        else:
+            await self.advertise("pair")
+            self.deadline = asyncio.get_running_loop().time() + PAIR_SECONDS
+            self.pairing_mode = "outgoing"
             await self.start_discovery()
         self.log(f"Pairing window opened ({self.pairing_mode})")
 
@@ -624,6 +668,7 @@ class Controller:
             "advertising": self.advertising, "seconds": int(self.pair_seconds),
             "pairing_mode": self.pairing_mode, "gatt_refresh_pending": self.refresh_pending,
             "discovery_owned": self.discovery_owned,
+            "incoming_agent_registered": self.incoming_agent_registered,
             "pairable": (await self.props.call_get(ADAPTER, "Pairable")).value,
             "protocol": "report" if self.profile.protocol else "boot",
             "subscribed": {name: report.ready for name, report in self.profile.reports.items()},
