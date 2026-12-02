@@ -133,11 +133,39 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.remote.profile.references["leds"].value, bytes((1, 2)))
 
     async def test_incoming_pairing_requires_system_pairability_without_writes(self):
+        self.remote.manager.call_get_managed_objects.return_value = {}
         self.remote.props = SimpleNamespace(call_get=AsyncMock(return_value=Variant("b", False)))
+        self.remote.agent_manager = SimpleNamespace(call_register_agent=AsyncMock())
         self.remote.gatt = Mock()
-        with self.assertRaisesRegex(RuntimeError, "Pairable"):
-            await self.remote.start_window(incoming=True)
-        self.remote.bus.export.assert_not_called()
+        with patch.object(hid.asyncio, "sleep", new=AsyncMock()):
+            with self.assertRaisesRegex(RuntimeError, "не разрешил"):
+                await self.remote.start_window(incoming=True)
+        self.remote.agent_manager.call_register_agent.assert_awaited_once_with(hid.AGENT, "NoInputNoOutput")
+        self.assertIsNone(self.remote.bus)
+        self.assertFalse(self.remote.incoming_agent_registered)
+
+    async def test_incoming_agent_precedes_advertisement_and_is_released(self):
+        self.remote.manager.call_get_managed_objects.return_value = {}
+        self.remote.props = SimpleNamespace(call_get=AsyncMock(return_value=Variant("b", True)))
+        self.remote.agent_manager = SimpleNamespace(
+            call_register_agent=AsyncMock(), call_unregister_agent=AsyncMock(),
+        )
+        async def advertise(*args):
+            self.assertTrue(self.remote.incoming_agent_registered)
+            self.assertGreater(self.remote.pair_seconds, 0)
+        self.remote.adv = SimpleNamespace(
+            call_register_advertisement=AsyncMock(side_effect=advertise),
+            call_unregister_advertisement=AsyncMock(),
+        )
+        await self.remote.start_window(incoming=True)
+        self.assertEqual(self.remote.pairing_mode, "incoming")
+        agent = next(args[1] for args, kwargs in self.remote.bus.export.call_args_list if args[0]==hid.AGENT)
+        agent.verify(TV_PATH)
+        with self.assertRaises(DBusError):
+            agent.verify(OTHER_PATH)
+        await self.remote.stop_advertisement()
+        self.remote.agent_manager.call_unregister_agent.assert_awaited_once_with(hid.AGENT)
+        self.assertFalse(self.remote.incoming_agent_registered)
 
     async def test_existing_bond_reconnects_with_no_pairable_window(self):
         self.remote.adv = SimpleNamespace(call_register_advertisement=AsyncMock())
