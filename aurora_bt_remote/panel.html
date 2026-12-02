@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aurora TV Remote</title>
+<style>
+  body { background: #142c29; color: #fae5be; font: 16px system-ui; padding: 12px; }
+  main { max-width: 520px; margin: auto; padding: 16px; border: 1px solid #b99657; border-radius: 16px; }
+  button { font: inherit; background: #edcf96; color: #49311b; border: 0; border-radius: 8px; min-height: 44px; padding: 8px 12px; }
+  button:disabled { opacity: .5; }
+  .row { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
+  .pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; max-width: 240px; margin: 16px auto; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<main>
+  <h1>Aurora TV Remote</h1>
+  <p id="state" role="status">Проверка Bluetooth…</p>
+  <details open>
+    <summary>Сопряжение и переподключение</summary>
+    <p>Укажите проверенный Bluetooth-адрес телевизора в настройках дополнения. Откройте окно поиска и выберите «Пульт и аксессуары» → «Добавить устройство» на ТВ.</p>
+    <div class="row">
+      <button data-action="register">Проверить HID</button>
+      <button data-action="pair">Открыть окно · 120 с</button>
+      <button data-action="pair_selected">Сопрячь выбранный ТВ</button>
+      <button data-action="reconnect">Переподключение</button>
+      <button data-action="reconnect" data-refresh="true">Обновить GATT</button>
+      <button data-action="stop">Остановить HID</button>
+    </div>
+    <details>
+      <summary>Входящее сопряжение со штатным агентом BlueZ</summary>
+      <p>Используйте этот режим, если администратор уже настроил штатный агент и адаптер допускает сопряжение. Подтвердите только свой ТВ.</p>
+      <button data-action="pair" data-incoming="true">Входящее окно · 120 с</button>
+    </details>
+  </details>
+  <div class="pad" aria-label="Навигация">
+    <span></span><button data-key="up" aria-label="Вверх" disabled>▲</button><span></span>
+    <button data-key="left" aria-label="Влево" disabled>◀</button><button data-key="ok" disabled>OK</button><button data-key="right" aria-label="Вправо" disabled>▶</button>
+    <span></span><button data-key="down" aria-label="Вниз" disabled>▼</button><span></span>
+  </div>
+  <div class="row">
+    <button data-key="back" disabled>Назад</button><button data-key="home" disabled>Домой</button>
+    <button data-key="menu" disabled>Меню</button><button data-key="volume_down" disabled>Громкость −</button>
+    <button data-key="mute" disabled>Без звука</button><button data-key="volume_up" disabled>Громкость +</button>
+    <button data-key="previous" disabled>Предыдущий</button><button data-key="play_pause" disabled>Пуск / пауза</button>
+    <button data-key="next" disabled>Следующий</button>
+  </div>
+  <p id="message" aria-live="polite"></p>
+  <details>
+    <summary>Диагностика Bluetooth</summary>
+    <pre id="diagnostics"></pre>
+  </details>
+</main>
+<script src="panel.js" defer></script>
+</html>

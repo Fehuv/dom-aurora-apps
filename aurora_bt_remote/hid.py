@@ -1,376 +1,670 @@
-import asyncio, json, os, time, threading, re, signal
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from dbus_next import Variant, DBusError, PropertyAccess, Message, MessageType
+"""Pairing and reconnect lifecycle for the Home Assistant add-on."""
+
+import asyncio
+import json
+import re
+import signal
+import time
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+
+from dbus_next import BusType, DBusError, Message, MessageType, PropertyAccess, Variant
 from dbus_next.aio import MessageBus
-from dbus_next.service import ServiceInterface, method, dbus_property
+from dbus_next.service import ServiceInterface, dbus_property, method
 
-ROOT='/org/aurora/hid'
-SVC=ROOT+'/service0'
-ADV='/org/aurora/advertisement'
-UUID=lambda n: '%08x-0000-1000-8000-00805f9b34fb'%n
-REPORT_MAP=bytes.fromhex('05 01 09 06 A1 01 85 01 05 07 19 E0 29 E7 15 00 25 01 75 01 95 08 81 02 95 01 75 08 81 01 95 06 75 08 15 00 25 65 05 07 19 00 29 65 81 00 C0 05 0C 09 01 A1 01 85 02 15 00 26 FF 03 19 00 2A FF 03 75 10 95 01 81 00 C0')
-KEYS={'up':('keyboard',0x52),'down':('keyboard',0x51),'left':('keyboard',0x50),'right':('keyboard',0x4f),'ok':('keyboard',0x28),'back':('keyboard',0x29),'home':('consumer',0x223),'menu':('consumer',0x40),'volume_up':('consumer',0xe9),'volume_down':('consumer',0xea),'mute':('consumer',0xe2),'play_pause':('consumer',0xcd),'next':('consumer',0xb5),'previous':('consumer',0xb6)}
-R=PropertyAccess.READ
-class Service(ServiceInterface):
-    def __init__(self,uuid=0x1812): super().__init__('org.bluez.GattService1'); self.uuid=uuid
-    @dbus_property(access=R)
-    def UUID(self)->'s': return UUID(self.uuid)
-    @dbus_property(access=R)
-    def Primary(self)->'b': return True
-    @dbus_property(access=R)
-    def Includes(self)->'ao': return []
+from .diagnostics import runtime_status
+from .hogp import CHARACTERISTIC, KEYS, ROOT, Profile, option, uuid
 
-class Char(ServiceInterface):
-    def __init__(self,uuid,flags,value,report=False,service=SVC):
-        super().__init__('org.bluez.GattCharacteristic1')
-        self.uuid=uuid; self.flags=flags; self.value=value; self.report=report; self.notifying=False; self.service=service
-    @dbus_property(access=R)
-    def UUID(self)->'s': return UUID(self.uuid)
-    @dbus_property(access=R)
-    def Service(self)->'o': return self.service
-    @dbus_property(access=R)
-    def Flags(self)->'as': return self.flags
-    @dbus_property(access=R)
-    def Value(self)->'ay': return self.value
-    @dbus_property(access=R)
-    def Notifying(self)->'b': return self.notifying
-    @method()
-    def ReadValue(self,options:'a{sv}')->'ay':
-        if 'read' not in self.flags and 'encrypt-read' not in self.flags: raise DBusError('org.bluez.Error.NotPermitted','read denied')
-        controller.log('GATT read '+hex(self.uuid)+' peer='+str(options.get('device',Variant('o','/')).value))
-        offset=options.get('offset',Variant('q',0)).value
-        if offset>len(self.value): raise DBusError('org.bluez.Error.InvalidOffset','offset')
-        return self.value[offset:]
-    @method()
-    def WriteValue(self,value:'ay',options:'a{sv}'):
-        controller.log('GATT write '+hex(self.uuid)+' peer='+str(options.get('device',Variant('o','/')).value))
-        if 'write-without-response' not in self.flags or len(value)!=1: raise DBusError('org.bluez.Error.NotPermitted','write denied')
-        if self.uuid==0x2a4e and bytes(value) not in (b'\x00',b'\x01'): raise DBusError('org.bluez.Error.NotSupported','invalid protocol')
-        self.value=bytes(value)
-    @method()
-    def StartNotify(self):
-        if not self.report: raise DBusError('org.bluez.Error.NotSupported','not a report')
-        controller.log('GATT subscribe '+hex(self.uuid)); self.notifying=True; self.emit_properties_changed({'Notifying':True})
-    @method()
-    def StopNotify(self):
-        controller.log('GATT unsubscribe '+hex(self.uuid)); self.notifying=False; self.emit_properties_changed({'Notifying':False})
-    def send(self,value):
-        self.value=value
-        self.emit_properties_changed({'Value':value})
 
-class Descriptor(ServiceInterface):
-    def __init__(self,path,number):
-        super().__init__('org.bluez.GattDescriptor1'); self.path=path; self.number=number
-    @dbus_property(access=R)
-    def UUID(self)->'s': return UUID(0x2908)
-    @dbus_property(access=R)
-    def Characteristic(self)->'o': return self.path
-    @dbus_property(access=R)
-    def Flags(self)->'as': return ['read','encrypt-read']
-    @method()
-    def ReadValue(self,options:'a{sv}')->'ay':
-        controller.log('GATT report reference read '+str(self.number))
-        return bytes([self.number,1])[options.get('offset',Variant('q',0)).value:]
+VERSION = "0.3.0"
+PAIR_SECONDS = 120
+BLUEZ = "org.bluez"
+DEVICE = BLUEZ + ".Device1"
+ADAPTER = BLUEZ + ".Adapter1"
+PROPERTIES = "org.freedesktop.DBus.Properties"
+OBJECTS = "org.freedesktop.DBus.ObjectManager"
+DBUS = "org.freedesktop.DBus"
+ADV = "/org/aurora/advertisement"
+AGENT = "/org/aurora/agent"
+READ = PropertyAccess.READ
+ADDRESS = r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}"
+
+
+@dataclass(frozen=True)
+class Settings:
+    adapter: str = "hci0"
+    address: str = ""
+    auto_reconnect: bool = False
+    remote_token: str = ""
+
+    @classmethod
+    def load(cls, directory):
+        try:
+            options = json.loads((directory / "options.json").read_text())
+        except FileNotFoundError:
+            return cls()
+        if not isinstance(options, dict):
+            raise ValueError("Ожидается объект в options.json")
+        adapter = options.get("adapter", "hci0")
+        address = options.get("tv_address", "")
+        auto_reconnect = options.get("auto_reconnect", False)
+        token = options.get("remote_token", "")
+        if not isinstance(adapter, str) or not re.fullmatch(r"hci[0-9]+", adapter):
+            raise ValueError("Некорректный adapter, ожидается hciN")
+        if not isinstance(address, str) or (address and not re.fullmatch(ADDRESS, address.upper())):
+            raise ValueError("Некорректный tv_address")
+        if type(auto_reconnect) is not bool:
+            raise ValueError("Некорректный auto_reconnect")
+        if not isinstance(token, str) or (token and not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token)):
+            raise ValueError("remote_token должен содержать 32–128 символов base64url")
+        return cls(adapter, address.upper(), auto_reconnect, token)
+
+
+@dataclass(frozen=True)
+class Television:
+    path: str
+    connected: bool
+    paired: bool
+    bonded: bool
+    services_resolved: bool
+
 
 class Advertisement(ServiceInterface):
-    def __init__(self,owner): super().__init__('org.bluez.LEAdvertisement1'); self.owner=owner
-    @dbus_property(access=R)
-    def Type(self)->'s': return 'peripheral'
-    @dbus_property(access=R)
-    def ServiceUUIDs(self)->'as': return [UUID(0x1812)]
-    @dbus_property(access=R)
-    def LocalName(self)->'s': return 'Aurora TV Remote'
-    @dbus_property(access=R)
-    def Appearance(self)->'q': return 0x03c1
-    @dbus_property(access=R)
-    def Discoverable(self)->'b': return True
-    @dbus_property(access=R)
-    def Timeout(self)->'q': return 120
-    @method()
-    def Release(self): self.owner.advertising=False
+    def __init__(self, owner, pairing):
+        super().__init__(BLUEZ + ".LEAdvertisement1")
+        self.owner = owner
+        self.pairing = pairing
 
-AGENT='/org/aurora/agent'
+    @dbus_property(access=READ)
+    def Type(self) -> 's':
+        return "peripheral"
+
+    @dbus_property(access=READ)
+    def ServiceUUIDs(self) -> 'as':
+        return [uuid(0x1812)]
+
+    @dbus_property(access=READ)
+    def LocalName(self) -> 's':
+        return "Aurora TV Remote"
+
+    @dbus_property(access=READ)
+    def Appearance(self) -> 'q':
+        return 0x03C1
+
+    @dbus_property(access=READ)
+    def Discoverable(self) -> 'b':
+        return self.pairing
+
+    @dbus_property(access=READ)
+    def Timeout(self) -> 'q':
+        return PAIR_SECONDS if self.pairing else 0
+
+    @method()
+    def Release(self):
+        if self.owner.advertisement is self:
+            self.owner.advertising = None
+            self.owner.log("BlueZ released advertisement")
+
+
 class Agent(ServiceInterface):
-    def __init__(self, owner):
-        super().__init__('org.bluez.Agent1'); self.owner=owner
-    def verify(self,device):
-        if not self.owner.advertising or time.monotonic()>self.owner.until or device!=self.owner.expected_path:
-            raise DBusError('org.bluez.Error.Rejected','Not the selected TV or pairing window closed')
-        self.owner.log('Agent authorization for selected TV')
+    """Agent for Device1.Pair. BlueZ may promote its first registered agent."""
+
+    def __init__(self, owner, peer):
+        super().__init__(BLUEZ + ".Agent1")
+        self.owner = owner
+        self.peer = peer
+
+    def verify(self, peer):
+        if peer != self.peer or self.owner.pair_seconds <= 0:
+            raise DBusError("org.bluez.Error.Rejected", "Pairing window or peer mismatch")
+
     @method()
-    def Release(self): self.owner.log('Agent released')
-    @method()
-    def RequestAuthorization(self,device:'o'): self.verify(device)
-    @method()
-    def RequestConfirmation(self,device:'o',passkey:'u'):
+    def RequestAuthorization(self, device: 'o'):
         self.verify(device)
-        self.owner.log('Numeric comparison requires explicit confirmation')
-        raise DBusError('org.bluez.Error.Rejected','Numeric comparison not supported in this test')
+        self.owner.log("Selected TV authorized by scoped agent")
+
     @method()
-    def AuthorizeService(self,device:'o',uuid:'s'):
+    def RequestConfirmation(self, device: 'o', passkey: 'u'):
         self.verify(device)
-        if uuid.lower()!=UUID(0x1812): raise DBusError('org.bluez.Error.Rejected','Not HID')
+        raise DBusError("org.bluez.Error.Rejected", "Use system agent for numeric comparison")
+
     @method()
-    def Cancel(self): self.owner.log('Pairing cancelled by BlueZ')
+    def AuthorizeService(self, device: 'o', service: 's'):
+        self.verify(device)
+        if service.lower() != uuid(0x1812):
+            raise DBusError("org.bluez.Error.Rejected", "Only HID is allowed")
+
+    @method()
+    def Cancel(self):
+        self.owner.log("BlueZ cancelled pairing")
+
+    @method()
+    def Release(self):
+        pass
+
+
+class ManagedBus(MessageBus):
+    def _finalize(self, err=None):
+        # dbus-next 0.2.3 unregisters event-loop handlers but leaves file
+        # wrappers open. Releasing them here avoids buildup on BlueZ restarts.
+        try:
+            super()._finalize(err)
+        finally:
+            self._stream.close()
+            self._sock.close()
+
 
 class Controller:
-    def __init__(self):
-        self.bus=None; self.registered=False; self.advertising=False; self.until=0; self.target=None; self.error=None; self.lock=asyncio.Lock(); self.objects=[]; self.reports={}; self.history=[]; self.timer=None; self.agent_registered=False; self.expected_path=None; self.pairable_before=None; self.timeout_before=None; self.previous_devices={}; self.monitor=None; self.monitor_task=None; self.monitor_events=[]; self.monitor_error=None
-        try:
-            with open('/data/target.json') as f: self.target=json.load(f).get('address')
-        except (OSError,ValueError): pass
-    def log(self,msg):
-        self.history=(self.history+[{'time':time.strftime('%H:%M:%S'),'event':msg}])[-100:]
-        print(msg,flush=True)
+    def __init__(self, settings):
+        self.settings = settings
+        self.adapter = f"/org/bluez/{settings.adapter}"
+        self.adapter_status = {}
+        self.bus = None
+        self.bluez_owner = None
+        self.registered = False
+        self.advertising = None
+        self.advertisement = None
+        self.deadline = 0
+        self.pairing_mode = None
+        self.target_path = None
+        self.tv_connected = False
+        self.refresh_pending = False
+        self.error = None
+        self.reconnect_enabled = settings.auto_reconnect
+        self.lock = asyncio.Lock()
+        self.history = deque(maxlen=48)
+        self.profile = Profile(self.accepts_peer, self.log)
+        self.runtime = runtime_status()
+
+    def log(self, event):
+        self.history.append({"time": time.strftime("%H:%M:%S"), "event": event})
+        print(event, flush=True)
+
+    @property
+    def pair_seconds(self):
+        return max(0, self.deadline - asyncio.get_running_loop().time())
+
+    def accepts_peer(self, path):
+        return self.registered and self.target_path is not None and path == self.target_path
+
+    @staticmethod
+    async def bus_call(bus, member, signature, body):
+        reply = await bus.call(
+            Message(destination=DBUS, path="/org/freedesktop/DBus", interface=DBUS,
+                    member=member, signature=signature, body=body)
+        )
+        if reply.message_type == MessageType.ERROR:
+            raise DBusError(reply.error_name, reply.body[0])
+        return reply.body
+
     async def connect(self):
-        if self.bus: return
-        p=next((p for p in ('/run/dbus/system_bus_socket','/var/run/dbus/system_bus_socket') if os.path.exists(p)),None)
-        if not p: raise RuntimeError('D-Bus socket unavailable')
-        self.bus=await MessageBus(bus_address='unix:path='+p).connect()
+        if self.bus is not None and self.bus.connected and self.bluez_owner:
+            return
+        if self.bus is not None:
+            self.reset_connection()
+        bus = ManagedBus(bus_type=BusType.SYSTEM, negotiate_unix_fd=True)
         try:
-            intro=await self.bus.introspect('org.bluez','/')
-            self.manager=self.bus.get_proxy_object('org.bluez','/',intro).get_interface('org.freedesktop.DBus.ObjectManager')
-            objects=await self.manager.call_get_managed_objects()
-            self.adapter=next(p for p,v in objects.items() if 'org.bluez.GattManager1' in v and 'org.bluez.LEAdvertisingManager1' in v)
-            intro=await self.bus.introspect('org.bluez',self.adapter)
-            proxy=self.bus.get_proxy_object('org.bluez',self.adapter,intro)
-            self.gatt=proxy.get_interface('org.bluez.GattManager1'); self.adv=proxy.get_interface('org.bluez.LEAdvertisingManager1')
-            self.props=proxy.get_interface('org.freedesktop.DBus.Properties')
-            intro=await self.bus.introspect('org.bluez','/org/bluez')
-            self.agent_manager=self.bus.get_proxy_object('org.bluez','/org/bluez',intro).get_interface('org.bluez.AgentManager1')
-            self.bus.add_message_handler(self.event)
-            await self.bus.call(Message(destination='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='AddMatch',signature='s',body=["type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'"]))
-        except Exception:
-            self.bus.disconnect(); self.bus=None; raise
-    def event(self,msg):
-        if msg.message_type==MessageType.SIGNAL and msg.interface=='org.freedesktop.DBus.Properties' and msg.member=='PropertiesChanged':
-            iface,changed,_=msg.body
-            if iface=='org.bluez.Device1':
-                changes={k:v.value for k,v in changed.items() if k in ('Connected','Paired','Bonded','ServicesResolved')}
-                if changes: self.log('Device '+str(msg.path).split('/')[-1]+': '+str(changes))
-        return False
-    async def monitor_start(self):
-        if self.monitor and self.monitor.returncode is None: return
-        self.monitor_events=[]; self.monitor_error=None
-        try:
-            self.monitor=await asyncio.create_subprocess_exec('btmon','-i','hci0',stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.STDOUT)
-            self.monitor_task=asyncio.create_task(self.monitor_read(self.monitor))
-        except Exception as e: self.monitor_error=str(e)
-    async def monitor_read(self,proc):
-        patterns=('LE Connection Complete','LE Enhanced Connection Complete','Connect Complete','Disconnect Complete','Encryption Change','Encryption Key Refresh Complete','Pairing Request','Pairing Response','Pairing Failed','Authentication Complete','IO Capability Request','User Confirmation Request','LE Long Term Key Request','ATT:','L2CAP: Connection Request','L2CAP: Connection Response','L2CAP: Disconnection','Status:','Reason:','Permission denied','Operation not permitted','Failed to')
-        while True:
-            raw=await proc.stdout.readline()
-            if not raw: break
-            line=raw.decode(errors='replace').strip()
-            if any(x in line for x in patterns):
-                self.monitor_events=(self.monitor_events+[line[:220]])[-160:]
-        await proc.wait()
-        if proc.returncode and proc.returncode!=-15: self.monitor_error='btmon exit '+str(proc.returncode)
-    async def monitor_stop(self):
-        if self.monitor and self.monitor.returncode is None:
-            self.monitor.terminate()
-            try: await asyncio.wait_for(self.monitor.wait(),3)
-            except asyncio.TimeoutError: self.monitor.kill(); await self.monitor.wait()
-        if self.monitor_task: await self.monitor_task
-        self.monitor=None; self.monitor_task=None
-    async def prepare_pairing(self):
-        objects=await self.manager.call_get_managed_objects()
-        matches=[p for p,v in objects.items() if 'org.bluez.Device1' in v and v['org.bluez.Device1'].get('Address',Variant('s','')).value.upper()=='60:3D:61:79:4B:95']
-        if len(matches)>1: raise RuntimeError('Ambiguous TV-Station')
-        self.expected_path=matches[0] if matches else self.adapter+'/dev_60_3D_61_79_4B_95'
-        self.bus.export(AGENT,Agent(self))
-        try:
-            await self.agent_manager.call_register_agent(AGENT,'NoInputNoOutput')
-            self.agent_registered=True
-            # Do not replace the system default agent; this agent handles our own pairing requests.
-            self.pairable_before=(await self.props.call_get('org.bluez.Adapter1','Pairable')).value
-            self.log('Adapter Pairable='+str(self.pairable_before))
-            if not self.pairable_before:
-                self.timeout_before=(await self.props.call_get('org.bluez.Adapter1','PairableTimeout')).value
-                await self.props.call_set('org.bluez.Adapter1','PairableTimeout',Variant('u',120))
-                await self.props.call_set('org.bluez.Adapter1','Pairable',Variant('b',True))
-                self.log('Pairable enabled for 120 seconds (BlueZ timeout)')
-            else:
-                self.log('Pairable already enabled; preserving existing settings')
-        except Exception:
-            await self.cleanup_agent()
+            await bus.connect()
+            self.bluez_owner, = await self.bus_call(bus, "GetNameOwner", "s", [BLUEZ])
+            bus.add_message_handler(self.event)
+            for rule in (
+                "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties'",
+                "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager'",
+                "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'",
+            ):
+                await self.bus_call(bus, "AddMatch", "s", [rule])
+            self.manager = await self.interface(bus, "/", OBJECTS)
+            objects = await self.manager.call_get_managed_objects()
+            adapter = objects.get(self.adapter, {})
+            if not all(BLUEZ + "." + name in adapter for name in ("GattManager1", "LEAdvertisingManager1", "Adapter1")):
+                raise RuntimeError("На выбранном адаптере нет GATT или LE Advertising Manager")
+            intro = await bus.introspect(BLUEZ, self.adapter)
+            proxy = bus.get_proxy_object(BLUEZ, self.adapter, intro)
+            self.gatt = proxy.get_interface(BLUEZ + ".GattManager1")
+            self.adv = proxy.get_interface(BLUEZ + ".LEAdvertisingManager1")
+            self.props = proxy.get_interface(PROPERTIES)
+            self.agent_manager = await self.interface(bus, "/org/bluez", BLUEZ + ".AgentManager1")
+            self.bus = bus
+        except BaseException:
+            bus.disconnect()
+            bus._finalize()
+            self.bluez_owner = None
             raise
-    async def cleanup_agent(self):
-        if self.bus and self.timeout_before is not None:
-            try:
-                await self.props.call_set('org.bluez.Adapter1','Pairable',Variant('b',False))
-                await self.props.call_set('org.bluez.Adapter1','PairableTimeout',Variant('u',self.timeout_before))
-                self.timeout_before=None
-                self.log('Original Pairable settings restored')
-            except Exception as e: self.log('Pairable restore failed: '+str(e))
-        if self.bus and self.agent_registered:
-            try: await self.agent_manager.call_unregister_agent(AGENT)
-            except Exception as e: self.log('Agent cleanup: '+str(e))
-        self.agent_registered=False
-        if self.bus: self.bus.unexport(AGENT)
-    async def devices(self):
-        objects=await self.manager.call_get_managed_objects()
-        result=[]
-        for p,v in objects.items():
-            if not p.startswith(self.adapter+'/') or 'org.bluez.Device1' not in v: continue
-            d=v['org.bluez.Device1']; get=lambda k,default=None:d[k].value if k in d else default
-            if get('Connected') or get('Paired'):
-                result.append({'name':get('Alias',''),'address':get('Address'),'connected':get('Connected',False),'paired':get('Paired',False),'bonded':get('Bonded'),'resolved':get('ServicesResolved'),'address_type':get('AddressType'),'uuids':get('UUIDs',[])})
-        return result
-    def export(self,p,obj):
-        self.bus.export(p,obj); self.objects.append((p,obj))
-    async def register(self):
-        if self.registered: return
-        await self.connect()
-        self.export(SVC,Service())
-        chars=[(0x2a4a,['read','encrypt-read'],bytes.fromhex('11010002'),None),(0x2a4b,['read','encrypt-read'],REPORT_MAP,None),(0x2a4d,['read','encrypt-read','notify'],bytes(8),'keyboard'),(0x2a4d,['read','encrypt-read','notify'],bytes(2),'consumer'),(0x2a4e,['read','encrypt-read','write-without-response','encrypt-write'],b'\x01',None),(0x2a4c,['write-without-response','encrypt-write'],b'\x00',None)]
-        for i,(u,flags,val,kind) in enumerate(chars):
-            p=SVC+'/char'+str(i); c=Char(u,flags,val,kind is not None); self.export(p,c)
-            if kind:
-                self.reports[kind]=c; self.export(p+'/desc0',Descriptor(p,1 if kind=='keyboard' else 2))
-        for path,uuid,chars2 in [(ROOT+'/service1',0x180f,[(0x2a19,bytes([100]))]),(ROOT+'/service2',0x180a,[(0x2a29,b'DOM Aurora'),(0x2a24,b'Aurora TV Remote')])]:
-            self.export(path,Service(uuid))
-            for i,(u,val) in enumerate(chars2): self.export(path+'/char'+str(i),Char(u,['read'],val,False,path))
-        self.boot=Char(0x2a22,['read','encrypt-read','notify'],bytes(8),True)
-        self.export(SVC+'/bootin',self.boot)
-        self.export(SVC+'/bootout',Char(0x2a32,['read','encrypt-read','write-without-response','encrypt-write'],bytes(1)))
+
+    @staticmethod
+    async def interface(bus, path, interface):
+        intro = await bus.introspect(BLUEZ, path)
+        return bus.get_proxy_object(BLUEZ, path, intro).get_interface(interface)
+
+    async def device_proxy(self, path):
+        return await self.interface(self.bus, path, DEVICE)
+
+    def event(self, message):
+        if message.message_type == MessageType.METHOD_CALL:
+            return self.handle_bluez_method(message)
+        if message.message_type != MessageType.SIGNAL:
+            return False
+        if message.sender == DBUS and message.member == "NameOwnerChanged":
+            if message.body[:2] == [BLUEZ, self.bluez_owner]:
+                self.reset_connection()
+                self.log("BlueZ owner changed")
+            return False
+        if message.sender != self.bluez_owner:
+            return False
+        if message.interface == OBJECTS and message.member == "InterfacesAdded":
+            path, interfaces = message.body
+            self.observe(path, interfaces.get(DEVICE, {}))
+        elif message.interface == OBJECTS and message.member == "InterfacesRemoved":
+            path, interfaces = message.body
+            if path == self.target_path and DEVICE in interfaces:
+                self.target_path = None
+                self.profile.reset()
+                self.log("Selected TV removed by BlueZ")
+        elif message.interface == PROPERTIES and message.member == "PropertiesChanged":
+            interface, changes, _ = message.body
+            if interface == DEVICE:
+                self.observe(message.path, changes)
+            elif interface == ADAPTER and message.path == self.adapter:
+                if changes.get("Powered") == Variant("b", False):
+                    self.profile.reset()
+        return False
+
+    def observe(self, path, changes):
+        if not path.startswith(self.adapter + "/"):
+            return
+        if self.is_selected(changes):
+            if self.target_path != path:
+                self.profile.reset()
+                self.target_path = path
+                self.log("Selected TV visible to BlueZ")
+        if path != self.target_path:
+            return
+        if "Address" in changes and not self.is_selected(changes):
+            self.target_path = None
+            self.profile.reset()
+            return
+        if "Connected" in changes:
+            self.track_connection(changes["Connected"].value)
+        if any(changes.get(key) == Variant("b", False) for key in ("Paired", "Bonded")):
+            self.profile.reset()
+        for key in ("Connected", "Paired", "Bonded", "ServicesResolved"):
+            if key in changes:
+                self.log(f"Selected TV {key}={changes[key].value}")
+
+    def handle_bluez_method(self, message):
+        if not message.path or not (message.path.startswith(ROOT + "/") or message.path in (ADV, AGENT)):
+            return False
+        if not (message.interface or "").startswith(BLUEZ + "."):
+            return False
+        if message.sender != self.bluez_owner:
+            raise DBusError("org.bluez.Error.Failed", "Expected BlueZ sender")
+        if message.interface != CHARACTERISTIC or message.member != "AcquireNotify":
+            return False
+        report = self.profile.notify_paths.get(message.path)
+        if report is None or message.signature != "a{sv}":
+            raise DBusError("org.bluez.Error.Failed", "Invalid notification request")
+        options, = message.body
+        if option(options, "link", "s", "") != "LE":
+            raise DBusError("org.bluez.Error.Failed", "HID notifications require an LE link")
+        mtu = option(options, "mtu", "q", 23)
+        if mtu < 23 or mtu > 517:
+            raise DBusError("org.bluez.Error.Failed", "Invalid ATT MTU")
+        receiver = report.acquire(option(options, "device", "o", "/"))
+        channel = report.channel
         try:
-            await asyncio.wait_for(self.gatt.call_register_application(ROOT,{}),10)
-            self.registered=True; self.log('GATT HID registered')
-        except Exception:
-            await self.stop(); raise
-    async def stop_ad(self):
-        if self.advertising:
-            try: await asyncio.wait_for(self.adv.call_unregister_advertisement(ADV),5)
-            except Exception as exc: self.log('Unregister advertisement: '+str(exc))
-        self.advertising=False; self.until=0
-        if self.bus: self.bus.unexport(ADV)
-        await self.cleanup_agent()
-        await self.monitor_stop()
-    async def expire(self):
-        await asyncio.sleep(120)
-        async with self.lock: await self.stop_ad(); self.log('Pairing window closed')
-    async def stop(self):
-        if self.timer and self.timer is not asyncio.current_task(): self.timer.cancel()
-        self.timer=None
-        await self.stop_ad()
-        if self.bus:
-            if self.registered:
-                try: await asyncio.wait_for(self.gatt.call_unregister_application(ROOT),5)
-                except Exception: pass
-            for p,obj in reversed(self.objects): self.bus.unexport(p,obj)
+            reply = Message.new_method_return(message, "hq", [0, mtu], [receiver.fileno()])
+            sent = self.bus.send(reply)
+        except BaseException:
+            receiver.close()
+            report.close()
+            raise
+
+        def close_sender_copy(future):
+            receiver.close()
+            if (future.cancelled() or future.exception()) and report.channel is channel:
+                report.close()
+
+        sent.add_done_callback(close_sender_copy)
+        return True
+
+    def reset_connection(self):
+        if self.bus is not None:
             self.bus.disconnect()
-        self.bus=None; self.objects=[]; self.registered=False; self.reports={}; self.pairable_before=None
+        self.bus = None
+        self.bluez_owner = None
+        self.registered = False
+        self.advertising = None
+        self.advertisement = None
+        self.deadline = 0
+        self.pairing_mode = None
+        self.target_path = None
+        self.tv_connected = False
+        self.refresh_pending = False
+        self.profile.reset()
+
+    def track_connection(self, connected):
+        if self.tv_connected and not connected:
+            self.profile.reset()
+            self.refresh_pending = self.registered
+        self.tv_connected = connected
+
+    def is_selected(self, properties):
+        return bool(self.settings.address) and option(properties, "Address", "s", "").upper() == self.settings.address
+
+    async def find_tv(self):
+        objects = await self.manager.call_get_managed_objects()
+        adapter = objects.get(self.adapter, {})
+        properties = adapter.get(ADAPTER, {})
+        advertising = adapter.get(BLUEZ + ".LEAdvertisingManager1", {})
+        self.adapter_status = {
+            "powered": option(properties, "Powered", "b", False),
+            "roles": option(properties, "Roles", "as", []),
+            "advertising_supported": option(advertising, "SupportedInstances", "y", 0),
+            "advertising_active": option(advertising, "ActiveInstances", "y", 0),
+        }
+        matches = [
+            (path, interfaces[DEVICE])
+            for path, interfaces in objects.items()
+            if path.startswith(self.adapter + "/") and DEVICE in interfaces and self.is_selected(interfaces[DEVICE])
+        ]
+        if len(matches) != 1:
+            self.track_connection(False)
+            self.target_path = None
+            self.profile.reset()
+            return None
+        path, fields = matches[0]
+        if self.target_path != path:
+            self.profile.reset()
+            self.target_path = path
+        tv = Television(path, *(option(fields, key, "b", False) for key in
+                                ("Connected", "Paired", "Bonded", "ServicesResolved")))
+        self.track_connection(tv.connected)
+        return tv
+
+    async def register(self):
+        await self.connect()
+        if self.registered:
+            return
+        try:
+            for path, interface in self.profile.objects.items():
+                self.bus.export(path, interface)
+            await asyncio.wait_for(self.gatt.call_register_application(ROOT, {}), 8)
+        except BaseException:
+            self.reset_connection()
+            raise
+        self.registered = True
+        self.log("GATT HID registered")
+
+    async def advertise(self, mode):
+        await self.stop_advertisement()
+        ad = Advertisement(self, mode == "pair")
+        self.advertisement = ad
+        self.bus.export(ADV, ad)
+        try:
+            await asyncio.wait_for(self.adv.call_register_advertisement(ADV, {}), 8)
+        except BaseException:
+            # A timed-out registration may have succeeded on BlueZ.
+            self.reset_connection()
+            raise
+        self.advertising = mode
+
+    async def stop_advertisement(self):
+        if self.advertisement is not None:
+            if self.advertising:
+                try:
+                    await asyncio.wait_for(self.adv.call_unregister_advertisement(ADV), 5)
+                except DBusError as exc:
+                    if exc.type != "org.bluez.Error.DoesNotExist":
+                        self.reset_connection()
+                        raise
+                except BaseException:
+                    self.reset_connection()
+                    raise
+            self.bus.unexport(ADV)
+        self.advertisement = None
+        self.advertising = None
+        self.deadline = 0
+        self.pairing_mode = None
+
+    def require_target(self):
+        if not self.settings.address:
+            raise RuntimeError("Укажите проверенный Bluetooth-адрес ТВ в настройках дополнения")
+
+    async def start_window(self, incoming=False):
+        self.require_target()
+        await self.connect()
+        if incoming and not (await self.props.call_get(ADAPTER, "Pairable")).value:
+            raise RuntimeError("Входящее сопряжение требует Pairable=true и штатного агента BlueZ")
+        tv = await self.find_tv()
+        if tv and tv.bonded:
+            raise RuntimeError("Bond ТВ уже сохранён. Используйте переподключение")
+        await self.register()
+        await self.advertise("pair")
+        self.deadline = asyncio.get_running_loop().time() + PAIR_SECONDS
+        self.pairing_mode = "incoming" if incoming else "outgoing"
+        self.log(f"Pairing window opened ({self.pairing_mode})")
+
+    async def pair_selected(self):
+        if self.advertising != "pair" or self.pairing_mode != "outgoing" or self.pair_seconds <= 0:
+            raise RuntimeError("Откройте окно исходящего сопряжения")
+        tv = await self.find_tv()
+        if not tv:
+            raise RuntimeError("BlueZ пока не видит выбранный ТВ. Откройте поиск на ТВ")
+        if tv.paired or tv.bonded:
+            raise RuntimeError("В BlueZ уже есть запись о сопряжении ТВ. Проверьте состояние bond")
+        proxy = await self.device_proxy(tv.path)
+        agent = Agent(self, tv.path)
+        self.bus.export(AGENT, agent)
+        try:
+            await asyncio.wait_for(self.agent_manager.call_register_agent(AGENT, "NoInputNoOutput"), 5)
+            try:
+                await asyncio.wait_for(proxy.call_pair(), min(35, self.pair_seconds))
+                self.log("Device1.Pair completed for selected TV")
+            except asyncio.TimeoutError:
+                try:
+                    await asyncio.wait_for(proxy.call_cancel_pairing(), 4)
+                except (DBusError, asyncio.TimeoutError):
+                    self.log("BlueZ did not acknowledge cancellation")
+                raise RuntimeError("Время ожидания Device1.Pair истекло") from None
+        finally:
+            if self.bus is not None:
+                try:
+                    await asyncio.wait_for(self.agent_manager.call_unregister_agent(AGENT), 5)
+                except DBusError as exc:
+                    if exc.type != "org.bluez.Error.DoesNotExist":
+                        self.reset_connection()
+                        raise
+                except BaseException:
+                    self.reset_connection()
+                    raise
+                finally:
+                    if self.bus is not None:
+                        self.bus.unexport(AGENT)
+
+    async def refresh_profile(self):
+        # BlueZ retains a bonded peer's CCC values after the notification FD
+        # closes. Removing this application invalidates CCC only for its handles.
+        await self.stop_advertisement()
+        try:
+            await asyncio.wait_for(self.gatt.call_unregister_application(ROOT), 5)
+            self.registered = False
+            for path in reversed(self.profile.objects):
+                self.bus.unexport(path)
+            self.profile.reset()
+            await self.register()
+        except BaseException:
+            self.reset_connection()
+            raise
+        self.refresh_pending = False
+        self.log("Aurora GATT refreshed after selected TV disconnect")
+
+    async def reconnect(self, refresh=False):
+        self.require_target()
+        await self.connect()
+        tv = await self.find_tv()
+        if not tv or not tv.paired or not tv.bonded:
+            raise RuntimeError("Для переподключения нужен сохранённый bond выбранного ТВ")
+        if refresh and tv.connected:
+            raise RuntimeError("Перед обновлением GATT отключите Aurora на ТВ, сохранив bond")
+        if self.registered and not tv.connected and (refresh or self.refresh_pending):
+            await self.refresh_profile()
+        await self.register()
+        if self.advertising != "reconnect":
+            await self.advertise("reconnect")
+            self.log("Connectable, non-discoverable advertising enabled")
+        self.reconnect_enabled = True
+
+    async def maintain(self):
+        if not (self.advertisement or self.reconnect_enabled):
+            return
+        await self.connect()
+        tv = await self.find_tv()
+        paired = tv and tv.paired and tv.bonded
+        if self.pairing_mode:
+            if paired or not self.pair_seconds or not self.advertising:
+                await self.stop_advertisement()
+                self.log("Pairing window closed")
+                if paired:
+                    await self.reconnect()
+            return
+        if self.reconnect_enabled and paired:
+            if self.advertising != "reconnect" or (self.refresh_pending and not tv.connected):
+                await self.reconnect()
+        elif self.advertising == "reconnect" and not paired:
+            await self.stop_advertisement()
+            self.log("Reconnect advertisement closed because bond is missing")
+
+    async def send_key(self, key):
+        if not isinstance(key, str) or key not in KEYS:
+            raise ValueError("Неизвестная команда HID")
+        if not self.registered:
+            raise RuntimeError("HID не зарегистрирован")
+        tv = await self.find_tv()
+        if not tv or not (tv.connected and tv.paired and tv.bonded):
+            raise RuntimeError("Нужно подключение к выбранному ТВ с сохранённым bond")
+        if self.profile.suspended:
+            raise RuntimeError("Выбранный ТВ приостановил HID")
+        report, pressed = self.profile.report_for(key)
+        if report is None:
+            raise RuntimeError("Эта клавиша недоступна в режиме Boot")
+        channel = report.channel
+        if channel is None:
+            raise RuntimeError("Выбранный ТВ не подписан на этот отчёт (CCCD)")
+        report.send(channel, pressed)
+        try:
+            await asyncio.sleep(0.09)
+        finally:
+            if report.channel is channel:
+                report.send(channel, bytes(len(pressed)))
+        if report.channel is not channel:
+            raise RuntimeError("Соединение HID разорвалось до отпускания")
+        self.log(f"HID press/release written: {key}")
+
+    async def remote_status(self):
+        await self.connect()
+        tv = await self.find_tv()
+        return {"ok": True, "ready_keys": self.ready_keys(tv)}
+
+    def ready_keys(self, tv):
+        ready = self.registered and tv and tv.connected and tv.paired and tv.bonded
+        return self.profile.keys_available() if ready else []
+
     async def status(self):
         await self.connect()
-        dev=await self.devices()
-        return {'ok':True,'version':'0.2.4','pairable':(await self.props.call_get('org.bluez.Adapter1','Pairable')).value,'agent_registered':self.agent_registered,'registered':self.registered,'advertising':self.advertising,'seconds':max(0,int(self.until-time.monotonic())) if self.advertising else 0,'target':self.target,'devices':dev,'subscribed':{k:c.notifying for k,c in self.reports.items()},'last_error':self.error,'history':self.history,'monitor_running':bool(self.monitor and self.monitor.returncode is None),'monitor_error':self.monitor_error,'monitor_events':self.monitor_events}
-    async def action(self,action,data):
+        tv = await self.find_tv()
+        return {
+            "ok": True, "ready_keys": self.ready_keys(tv),
+            "version": VERSION, "registered": self.registered,
+            "target_configured": bool(self.settings.address),
+            "tv": {"known": bool(tv), "connected": bool(tv and tv.connected),
+                   "paired": bool(tv and tv.paired), "bonded": bool(tv and tv.bonded),
+                   "services_resolved": bool(tv and tv.services_resolved)},
+            "advertising": self.advertising, "seconds": int(self.pair_seconds),
+            "pairing_mode": self.pairing_mode, "gatt_refresh_pending": self.refresh_pending,
+            "pairable": (await self.props.call_get(ADAPTER, "Pairable")).value,
+            "protocol": "report" if self.profile.protocol else "boot",
+            "subscribed": {name: report.ready for name, report in self.profile.reports.items()},
+            "suspended": self.profile.suspended, "runtime": self.runtime,
+            "adapter": self.settings.adapter, "adapter_status": self.adapter_status,
+            "last_error": self.error,
+            "history": list(self.history),
+        }
+
+    async def stop(self):
+        self.reconnect_enabled = False
+        self.reset_connection()
+        self.log("HID stopped")
+
+    async def action(self, action, data):
         async with self.lock:
+            if action == "register":
+                await self.register()
+            elif action == "pair":
+                incoming = data.get("incoming", False)
+                if type(incoming) is not bool:
+                    raise ValueError("Некорректный режим сопряжения")
+                await self.start_window(incoming)
+            elif action == "pair_selected":
+                await self.pair_selected()
+            elif action == "reconnect":
+                refresh = data.get("refresh", False)
+                if type(refresh) is not bool:
+                    raise ValueError("Некорректный режим обновления GATT")
+                await self.reconnect(refresh)
+            elif action == "stop":
+                await self.stop()
+            elif action == "key":
+                await self.send_key(data.get("key"))
+            else:
+                raise ValueError("Неизвестное действие")
+            self.error = None
+            return {"ok": True}
+
+    async def background(self):
+        while True:
             try:
-                if action=='register': await self.register()
-                elif action=='pair':
-                    await self.register()
-                    if self.timer: self.timer.cancel()
-                    await self.stop_ad()
-                    await self.monitor_start()
-                    try: await self.prepare_pairing()
-                    except Exception:
-                        await self.monitor_stop(); raise
-                    await asyncio.sleep(.5)
-                    self.bus.export(ADV,Advertisement(self))
-                    try: await asyncio.wait_for(self.adv.call_register_advertisement(ADV,{}),10)
-                    except Exception:
-                        await self.stop_ad(); raise
-                    self.advertising=True; self.until=time.monotonic()+120; self.timer=asyncio.create_task(self.expire()); self.log('120-second advertising window opened')
-                elif action=='forget_tv':
-                    if data.get('address')!='60:3D:61:79:4B:95': raise ValueError('Only confirmed TV address allowed')
-                    await self.stop()
-                    await self.connect()
-                    objects=await self.manager.call_get_managed_objects()
-                    matches=[p for p,v in objects.items() if p.startswith(self.adapter+'/') and 'org.bluez.Device1' in v and v['org.bluez.Device1'].get('Address',Variant('s','')).value.upper()=='60:3D:61:79:4B:95']
-                    if len(matches)!=1: raise RuntimeError('Expected one known TV')
-                    d=objects[matches[0]]['org.bluez.Device1']
-                    if d.get('Connected',Variant('b',False)).value: raise RuntimeError('TV still connected')
-                    if d.get('Alias',Variant('s','')).value!='TV-Station': raise RuntimeError('TV identity mismatch')
-                    intro=await self.bus.introspect('org.bluez',self.adapter)
-                    adapter=self.bus.get_proxy_object('org.bluez',self.adapter,intro).get_interface('org.bluez.Adapter1')
-                    await adapter.call_remove_device(matches[0])
-                    self.target=None
-                    if os.path.exists('/data/target.json'): os.unlink('/data/target.json')
-                    self.log('Removed only confirmed TV-Station bond')
-                elif action=='stop': await self.stop()
-                elif action=='target':
-                    await self.connect()
-                    addr=str(data.get('address','')).upper()
-                    if not re.fullmatch('[0-9A-F]{2}(:[0-9A-F]{2}){5}',addr): raise ValueError('Invalid address')
-                    if addr!='60:3D:61:79:4B:95' or not any(d['address']==addr and d['paired'] for d in await self.devices()): raise ValueError('Choose the known paired TV')
-                    self.target=addr
-                    with open('/data/target.tmp','w') as f: json.dump({'address':addr},f)
-                    os.replace('/data/target.tmp','/data/target.json'); self.log('Target selected')
-                elif action=='key':
-                    key=data.get('key'); kind,val=KEYS[key]
-                    if not self.registered or not self.target: raise RuntimeError('Register HID and select paired TV first')
-                    connected=[d for d in await self.devices() if d['connected']]
-                    if len(connected)!=1 or connected[0]['address']!=self.target or not connected[0]['paired']: raise RuntimeError('Only the selected paired TV may be connected; command blocked')
-                    c=self.reports[kind]
-                    if kind=='keyboard' and not c.notifying and self.boot.notifying: c=self.boot
-                    if not c.notifying: raise RuntimeError('TV has not subscribed to this HID report')
-                    pressed=bytes([0,0,val,0,0,0,0,0]) if kind=='keyboard' else val.to_bytes(2,'little')
-                    try:
-                        c.send(pressed); await asyncio.sleep(.09)
-                    finally: c.send(bytes(len(pressed)))
-                    self.log('HID report emitted: '+key)
-                else: raise ValueError('Unknown action')
-                self.error=None
-                return await self.status()
+                async with self.lock:
+                    await asyncio.wait_for(self.maintain(), 25)
             except Exception as exc:
-                self.error=str(exc); self.log('Error: '+self.error)
-                return {'ok':False,'error':self.error,'registered':self.registered,'advertising':self.advertising}
+                error = public_error(exc)
+                if error != self.error:
+                    self.log(error)
+                    self.error = error
+            await asyncio.sleep(2)
 
-PAGE='''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Aurora TV Remote</title><style>body{background:#142c29;color:#fae5be;font:16px system-ui;padding:14px}main{max-width:530px;margin:auto;padding:16px;border:1px solid #b99657;border-radius:20px;background:#203a36}button,select{font:inherit;background:#edcf96;color:#49311b;border:1px solid #b99657;border-radius:12px;padding:12px;margin:3px;min-height:44px}button:disabled{opacity:.4}.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;max-width:260px;margin:auto}.row{display:flex;flex-wrap:wrap;justify-content:center}pre{font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere}small{display:block}#msg{min-height:30px}</style><main><h2>DOM Aurora · TV Remote</h2><small>0.2.4 · экспериментальный BLE HID</small><p id="state">Загрузка…</p><div class="row"><button onclick="act('register')">Проверить HID</button><button onclick="act('pair')">Сопряжение · 120 с</button><button onclick="act('stop')">Остановить HID</button></div><p>На ТВ: настройки Bluetooth → добавить устройство → Aurora TV Remote. Затем выберите именно телевизор ниже.</p><select id="tv"><option value="">Подключённые устройства</option></select><button onclick="act('target',{address:document.querySelector('#tv').value})">Выбрать ТВ</button><div class="pad"><span></span><button data-key="up">▲</button><span></span><button data-key="left">◀</button><button data-key="ok">OK</button><button data-key="right">▶</button><span></span><button data-key="down">▼</button><span></span></div><div class="row"><button data-key="back">Назад</button><button data-key="home">Домой</button><button data-key="menu">Меню</button><button data-key="volume_down">−</button><button data-key="mute">Тихо</button><button data-key="volume_up">+</button><button data-key="previous">⏮</button><button data-key="play_pause">⏯</button><button data-key="next">⏭</button></div><p id="msg"></p><details><summary>Диагностика и журнал</summary><pre id="raw"></pre></details></main><script>
-const q=s=>document.querySelector(s);
-let busy=false;
-function show(s){q('#state').textContent=(s.registered?'HID зарегистрирован':'HID выключен')+(s.advertising?' · поиск '+s.seconds+' с':'')+(s.target?' · ТВ выбран':'');q('#raw').textContent=JSON.stringify(s,null,2);let old=q('#tv').value;if(document.activeElement!==q('#tv')){q('#tv').replaceChildren(new Option('Выберите ТВ',''));for(const d of s.devices||[])if(d.paired)q('#tv').add(new Option(d.name+' · '+d.address,d.address));q('#tv').value=old||s.target||'';}for(const b of document.querySelectorAll('[data-key]'))b.disabled=!(s.registered&&s.target&&s.devices?.filter(d=>d.connected).length===1&&s.devices.some(d=>d.connected&&d.paired&&d.address===s.target)&&(b.dataset.key.match(/^(up|down|left|right|ok|back)$/)?s.subscribed?.keyboard:s.subscribed?.consumer));}
-async function refresh(){if(busy)return;try{show(await(await fetch('api/status',{cache:'no-store'})).json())}catch(e){q('#msg').textContent=e.message}}
-async function act(a,d={}){if(busy)return;busy=true;try{const s=await(await fetch('api/'+a,{method:'POST',headers:{'Content-Type':'application/json','X-Aurora-Action':'1'},body:JSON.stringify(d)})).json();q('#msg').textContent=s.ok?'Команда обработана; проверьте ТВ':s.error;show(s)}catch(e){q('#msg').textContent=e.message}finally{busy=false;refresh()}}
-for(const b of document.querySelectorAll('[data-key]'))b.onclick=()=>act('key',{key:b.dataset.key});refresh();setInterval(refresh,2500);
-</script></html>'''
 
-class HTTP(BaseHTTPRequestHandler):
-    def reply(self,result,status=200):
-        raw=json.dumps(result,ensure_ascii=False).encode()
-        self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(raw)
-    def run(self,coro):
-        return asyncio.run_coroutine_threadsafe(coro,loop).result(timeout=35)
-    def do_GET(self):
-        path=self.path.split('?')[0]
-        if path=='/':
-            self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.end_headers();self.wfile.write(PAGE.encode());return
-        if path!='/api/status': self.send_error(404);return
-        try: self.reply(self.run(controller.status()))
-        except Exception as e: self.reply({'ok':False,'error':str(e)},503)
-    def do_POST(self):
-        if not self.path.startswith('/api/') or self.headers.get('X-Aurora-Action')!='1' or self.headers.get('Content-Type','').split(';')[0]!='application/json':
-            self.send_error(403);return
-        try:
-            size=int(self.headers.get('Content-Length','0'))
-            if not 0<size<=1024: raise ValueError('Invalid request size')
-            data=json.loads(self.rfile.read(size))
-            if not isinstance(data,dict): raise ValueError('Invalid body')
-            result=self.run(controller.action(self.path[5:],data)); self.reply(result,200 if result.get('ok') else 409)
-        except Exception as e: self.reply({'ok':False,'error':str(e)},400)
+def public_error(exc):
+    if isinstance(exc, DBusError):
+        return f"BlueZ: {exc.type}"
+    if isinstance(exc, (ValueError, RuntimeError)):
+        return str(exc)
+    if isinstance(exc, asyncio.TimeoutError):
+        return "Истекло время ожидания BlueZ"
+    return f"Системная ошибка: {type(exc).__name__}"
+
 
 async def main():
-    global loop,controller
-    loop=asyncio.get_running_loop();controller=Controller()
-    http=ThreadingHTTPServer(('0.0.0.0',8099),HTTP)
-    threading.Thread(target=http.serve_forever,daemon=True).start()
-    print('Aurora 0.2.4 started; HID inactive',flush=True)
-    done=asyncio.Event()
-    for sig in (signal.SIGTERM,signal.SIGINT): loop.add_signal_handler(sig,done.set)
-    try: await done.wait()
-    finally:
-        async with controller.lock: await controller.stop()
+    from .web import serve
 
-if __name__=='__main__': asyncio.run(main())
+    directory = Path("/data")
+    controller = Controller(Settings.load(directory))
+    server = serve(controller, asyncio.get_running_loop())
+    background = asyncio.create_task(controller.background())
+    done = asyncio.Event()
+    for name in (signal.SIGTERM, signal.SIGINT):
+        asyncio.get_running_loop().add_signal_handler(name, done.set)
+    print(f"Aurora {VERSION} started", flush=True)
+    try:
+        await done.wait()
+    finally:
+        await asyncio.to_thread(server.shutdown)
+        server.server_close()
+        background.cancel()
+        await asyncio.gather(background, return_exceptions=True)
+        async with controller.lock:
+            await controller.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
