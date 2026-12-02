@@ -17,7 +17,7 @@ from .diagnostics import runtime_status
 from .hogp import CHARACTERISTIC, KEYS, ROOT, Profile, option, uuid
 
 
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 PAIR_SECONDS = 120
 BLUEZ = "org.bluez"
 DEVICE = BLUEZ + ".Device1"
@@ -488,6 +488,33 @@ class Controller:
         if not self.settings.address:
             raise RuntimeError("Укажите проверенный Bluetooth-адрес ТВ в настройках дополнения")
 
+    async def arm_incoming(self, tv, pairing_mode, advertising_mode):
+        # A user-initiated window for one configured peer. Register the
+        # agent before advertising; never request default agent or change
+        # global adapter properties.
+        await self.stop_advertisement()
+        self.deadline = asyncio.get_running_loop().time() + PAIR_SECONDS
+        self.pairing_mode = pairing_mode
+        peer = tv.path if tv else self.adapter + "/dev_" + self.settings.address.replace(":", "_")
+        self.bus.export(AGENT, Agent(self, peer))
+        try:
+            await asyncio.wait_for(self.agent_manager.call_register_agent(AGENT, "NoInputNoOutput"), 5)
+            self.incoming_agent_registered = True
+            self.log("Scoped incoming agent registered before advertising")
+            pairable = False
+            for _ in range(10):
+                pairable = (await self.props.call_get(ADAPTER, "Pairable")).value
+                if pairable:
+                    break
+                await asyncio.sleep(.2)
+            self.log(f"Incoming preflight Pairable={pairable}")
+            if not pairable:
+                raise RuntimeError("BlueZ не разрешил входящее сопряжение; системные настройки не изменены")
+            await self.advertise(advertising_mode, reset=False)
+        except BaseException:
+            self.reset_connection()
+            raise
+
     async def start_window(self, incoming=False):
         self.require_target()
         await self.connect()
@@ -496,31 +523,7 @@ class Controller:
             raise RuntimeError("Bond ТВ уже сохранён. Используйте переподключение")
         await self.register()
         if incoming:
-            # Register a target-only agent BEFORE advertising. BlueZ may
-            # select its first agent as default, but never request default
-            # status or write global adapter settings from this application.
-            await self.stop_advertisement()
-            self.deadline = asyncio.get_running_loop().time() + PAIR_SECONDS
-            self.pairing_mode = "incoming"
-            peer = tv.path if tv else self.adapter + "/dev_" + self.settings.address.replace(":", "_")
-            self.bus.export(AGENT, Agent(self, peer))
-            try:
-                await asyncio.wait_for(self.agent_manager.call_register_agent(AGENT, "NoInputNoOutput"), 5)
-                self.incoming_agent_registered = True
-                self.log("Scoped incoming agent registered before advertising")
-                pairable = False
-                for _ in range(10):
-                    pairable = (await self.props.call_get(ADAPTER, "Pairable")).value
-                    if pairable:
-                        break
-                    await asyncio.sleep(.2)
-                self.log(f"Incoming preflight Pairable={pairable}")
-                if not pairable:
-                    raise RuntimeError("BlueZ не разрешил входящее сопряжение; системные настройки не изменены")
-                await self.advertise("pair", reset=False)
-            except BaseException:
-                self.reset_connection()
-                raise
+            await self.arm_incoming(tv, "incoming", "pair")
         else:
             await self.advertise("pair")
             self.deadline = asyncio.get_running_loop().time() + PAIR_SECONDS
@@ -599,10 +602,9 @@ class Controller:
         await self.register()
         self.reconnect_enabled = True
         if visible:
-            await self.advertise("recover")
-            self.deadline = asyncio.get_running_loop().time() + PAIR_SECONDS
-            self.log("Bonded recovery advertisement opened for 120 seconds; bond unchanged")
-        elif self.advertising != "reconnect":
+            await self.arm_incoming(tv, "recovery", "recover")
+            self.log("Bonded recovery window opened for 120 seconds with scoped agent; no bond deletion")
+        elif self.advertising != "reconnect" and not tv.connected:
             await self.advertise("reconnect")
             self.log("Connectable, non-discoverable advertising enabled")
 
@@ -612,6 +614,17 @@ class Controller:
         await self.connect()
         tv = await self.find_tv()
         paired = tv and tv.paired and tv.bonded
+        if self.pairing_mode == "recovery":
+            # The old bond must not end a repair window prematurely.
+            # Keep the scoped agent until the window expires, even if
+            # BlueZ releases the advertisement when the TV connects.
+            if self.pair_seconds:
+                return
+            await self.stop_advertisement()
+            self.log("Bonded recovery window ended")
+            if paired:
+                await self.reconnect()
+            return
         if self.pairing_mode:
             if paired or not self.pair_seconds or not self.advertising:
                 await self.stop_advertisement()
@@ -619,18 +632,8 @@ class Controller:
                 if paired:
                     await self.reconnect()
             return
-        if self.advertising == "recover":
-            if not paired:
-                await self.stop_advertisement()
-                self.log("Recovery advertisement closed because bond is missing")
-            elif self.pair_seconds:
-                return
-            else:
-                await self.reconnect()
-                self.log("Recovery window ended; normal reconnect advertising restored")
-            return
         if self.reconnect_enabled and paired:
-            if self.advertising != "reconnect":
+            if self.advertising != "reconnect" and not tv.connected:
                 await self.reconnect()
         elif self.advertising == "reconnect" and not paired:
             await self.stop_advertisement()
