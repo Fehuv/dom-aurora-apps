@@ -1,4 +1,4 @@
-import asyncio, json, os, time, threading, re
+import asyncio, json, os, time, threading, re, signal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dbus_next import Variant, DBusError, PropertyAccess, Message, MessageType
 from dbus_next.aio import MessageBus
@@ -112,7 +112,7 @@ class Agent(ServiceInterface):
 
 class Controller:
     def __init__(self):
-        self.bus=None; self.registered=False; self.advertising=False; self.until=0; self.target=None; self.error=None; self.lock=asyncio.Lock(); self.objects=[]; self.reports={}; self.history=[]; self.timer=None; self.agent_registered=False; self.expected_path=None; self.pairable_before=None; self.previous_devices={}
+        self.bus=None; self.registered=False; self.advertising=False; self.until=0; self.target=None; self.error=None; self.lock=asyncio.Lock(); self.objects=[]; self.reports={}; self.history=[]; self.timer=None; self.agent_registered=False; self.expected_path=None; self.pairable_before=None; self.timeout_before=None; self.previous_devices={}
         try:
             with open('/data/target.json') as f: self.target=json.load(f).get('address')
         except (OSError,ValueError): pass
@@ -159,11 +159,23 @@ class Controller:
             self.pairable_before=(await self.props.call_get('org.bluez.Adapter1','Pairable')).value
             self.log('Adapter Pairable='+str(self.pairable_before))
             if not self.pairable_before:
-                raise RuntimeError('Adapter not pairable; global setting left unchanged')
+                self.timeout_before=(await self.props.call_get('org.bluez.Adapter1','PairableTimeout')).value
+                await self.props.call_set('org.bluez.Adapter1','PairableTimeout',Variant('u',120))
+                await self.props.call_set('org.bluez.Adapter1','Pairable',Variant('b',True))
+                self.log('Pairable enabled for 120 seconds (BlueZ timeout)')
+            else:
+                self.log('Pairable already enabled; preserving existing settings')
         except Exception:
             await self.cleanup_agent()
             raise
     async def cleanup_agent(self):
+        if self.bus and self.timeout_before is not None:
+            try:
+                await self.props.call_set('org.bluez.Adapter1','Pairable',Variant('b',False))
+                await self.props.call_set('org.bluez.Adapter1','PairableTimeout',Variant('u',self.timeout_before))
+                self.timeout_before=None
+                self.log('Original Pairable settings restored')
+            except Exception as e: self.log('Pairable restore failed: '+str(e))
         if self.bus and self.agent_registered:
             try: await self.agent_manager.call_unregister_agent(AGENT)
             except Exception as e: self.log('Agent cleanup: '+str(e))
@@ -214,11 +226,11 @@ class Controller:
                 except Exception: pass
             for p,obj in reversed(self.objects): self.bus.unexport(p,obj)
             self.bus.disconnect()
-        self.bus=None; self.objects=[]; self.registered=False; self.reports={}
+        self.bus=None; self.objects=[]; self.registered=False; self.reports={}; self.pairable_before=None
     async def status(self):
         await self.connect()
         dev=await self.devices()
-        return {'ok':True,'version':'0.2.1','pairable':(await self.props.call_get('org.bluez.Adapter1','Pairable')).value,'agent_registered':self.agent_registered,'registered':self.registered,'advertising':self.advertising,'seconds':max(0,int(self.until-time.monotonic())) if self.advertising else 0,'target':self.target,'devices':dev,'subscribed':{k:c.notifying for k,c in self.reports.items()},'last_error':self.error,'history':self.history}
+        return {'ok':True,'version':'0.2.2','pairable':(await self.props.call_get('org.bluez.Adapter1','Pairable')).value,'agent_registered':self.agent_registered,'registered':self.registered,'advertising':self.advertising,'seconds':max(0,int(self.until-time.monotonic())) if self.advertising else 0,'target':self.target,'devices':dev,'subscribed':{k:c.notifying for k,c in self.reports.items()},'last_error':self.error,'history':self.history}
     async def action(self,action,data):
         async with self.lock:
             try:
@@ -261,7 +273,7 @@ class Controller:
                 self.error=str(exc); self.log('Error: '+self.error)
                 return {'ok':False,'error':self.error,'registered':self.registered,'advertising':self.advertising}
 
-PAGE='''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Aurora TV Remote</title><style>body{background:#142c29;color:#fae5be;font:16px system-ui;padding:14px}main{max-width:530px;margin:auto;padding:16px;border:1px solid #b99657;border-radius:20px;background:#203a36}button,select{font:inherit;background:#edcf96;color:#49311b;border:1px solid #b99657;border-radius:12px;padding:12px;margin:3px;min-height:44px}button:disabled{opacity:.4}.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;max-width:260px;margin:auto}.row{display:flex;flex-wrap:wrap;justify-content:center}pre{font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere}small{display:block}#msg{min-height:30px}</style><main><h2>DOM Aurora · TV Remote</h2><small>0.2.1 · экспериментальный BLE HID</small><p id="state">Загрузка…</p><div class="row"><button onclick="act('register')">Проверить HID</button><button onclick="act('pair')">Сопряжение · 120 с</button><button onclick="act('stop')">Остановить HID</button></div><p>На ТВ: настройки Bluetooth → добавить устройство → Aurora TV Remote. Затем выберите именно телевизор ниже.</p><select id="tv"><option value="">Подключённые устройства</option></select><button onclick="act('target',{address:document.querySelector('#tv').value})">Выбрать ТВ</button><div class="pad"><span></span><button data-key="up">▲</button><span></span><button data-key="left">◀</button><button data-key="ok">OK</button><button data-key="right">▶</button><span></span><button data-key="down">▼</button><span></span></div><div class="row"><button data-key="back">Назад</button><button data-key="home">Домой</button><button data-key="menu">Меню</button><button data-key="volume_down">−</button><button data-key="mute">Тихо</button><button data-key="volume_up">+</button><button data-key="previous">⏮</button><button data-key="play_pause">⏯</button><button data-key="next">⏭</button></div><p id="msg"></p><details><summary>Диагностика и журнал</summary><pre id="raw"></pre></details></main><script>
+PAGE='''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Aurora TV Remote</title><style>body{background:#142c29;color:#fae5be;font:16px system-ui;padding:14px}main{max-width:530px;margin:auto;padding:16px;border:1px solid #b99657;border-radius:20px;background:#203a36}button,select{font:inherit;background:#edcf96;color:#49311b;border:1px solid #b99657;border-radius:12px;padding:12px;margin:3px;min-height:44px}button:disabled{opacity:.4}.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;max-width:260px;margin:auto}.row{display:flex;flex-wrap:wrap;justify-content:center}pre{font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere}small{display:block}#msg{min-height:30px}</style><main><h2>DOM Aurora · TV Remote</h2><small>0.2.2 · экспериментальный BLE HID</small><p id="state">Загрузка…</p><div class="row"><button onclick="act('register')">Проверить HID</button><button onclick="act('pair')">Сопряжение · 120 с</button><button onclick="act('stop')">Остановить HID</button></div><p>На ТВ: настройки Bluetooth → добавить устройство → Aurora TV Remote. Затем выберите именно телевизор ниже.</p><select id="tv"><option value="">Подключённые устройства</option></select><button onclick="act('target',{address:document.querySelector('#tv').value})">Выбрать ТВ</button><div class="pad"><span></span><button data-key="up">▲</button><span></span><button data-key="left">◀</button><button data-key="ok">OK</button><button data-key="right">▶</button><span></span><button data-key="down">▼</button><span></span></div><div class="row"><button data-key="back">Назад</button><button data-key="home">Домой</button><button data-key="menu">Меню</button><button data-key="volume_down">−</button><button data-key="mute">Тихо</button><button data-key="volume_up">+</button><button data-key="previous">⏮</button><button data-key="play_pause">⏯</button><button data-key="next">⏭</button></div><p id="msg"></p><details><summary>Диагностика и журнал</summary><pre id="raw"></pre></details></main><script>
 const q=s=>document.querySelector(s);
 let busy=false;
 function show(s){q('#state').textContent=(s.registered?'HID зарегистрирован':'HID выключен')+(s.advertising?' · поиск '+s.seconds+' с':'')+(s.target?' · ТВ выбран':'');q('#raw').textContent=JSON.stringify(s,null,2);let old=q('#tv').value;q('#tv').replaceChildren(new Option('Выберите ТВ',''));for(const d of s.devices||[])if(d.paired&&d.connected)q('#tv').add(new Option(d.name+' · '+d.address,d.address));q('#tv').value=old||s.target||'';for(const b of document.querySelectorAll('[data-key]'))b.disabled=!(s.registered&&s.target&&s.devices?.filter(d=>d.connected).length===1&&s.devices.some(d=>d.connected&&d.paired&&d.address===s.target)&&(b.dataset.key.match(/^(up|down|left|right|ok|back)$/)?s.subscribed?.keyboard:s.subscribed?.consumer));}
@@ -299,7 +311,11 @@ async def main():
     loop=asyncio.get_running_loop();controller=Controller()
     http=ThreadingHTTPServer(('0.0.0.0',8099),HTTP)
     threading.Thread(target=http.serve_forever,daemon=True).start()
-    print('Aurora 0.2.1 started; HID inactive',flush=True)
-    await asyncio.Event().wait()
+    print('Aurora 0.2.2 started; HID inactive',flush=True)
+    done=asyncio.Event()
+    for sig in (signal.SIGTERM,signal.SIGINT): loop.add_signal_handler(sig,done.set)
+    try: await done.wait()
+    finally:
+        async with controller.lock: await controller.stop()
 
 if __name__=='__main__': asyncio.run(main())
