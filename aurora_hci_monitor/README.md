@@ -1,0 +1,2 @@
+# DOM Aurora HCI Monitor
+Manual, bounded passive diagnostic. Uses host network namespace and NET_RAW for Linux HCI monitor sockets. Does not send commands to the adapter, change BlueZ settings, use HCI user channel, expose HTTP ports, or save packet contents. Only connection metadata and protocol opcode/status for the exact configured address and tracked connection handles are printed. Start before connecting the target TV; existing connections or an unmatched private address may not be identified. Stop after one test. Protection stays enabled; no full_access or NET_ADMIN.
