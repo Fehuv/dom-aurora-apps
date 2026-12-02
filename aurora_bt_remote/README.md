@@ -1,2 +1,2 @@
-# DOM Aurora Bluetooth Remote 0.1.0
-Read-only BlueZ capability diagnostic. No pairing, advertising, HID registration or adapter settings changes. Install through the HA app store. Open the Ingress UI or GET /api/status. GATT and advertising availability alone do not demonstrate YaOS compatibility.
+# DOM Aurora Bluetooth Remote 0.2.0
+Experimental BLE HID over GATT, not verified on YaOS. HID inactive at startup. Register or advertise explicitly via ingress. Advertising expires after 120 seconds. Select the connected paired television before issuing commands. Commands are blocked if another Bluetooth device is connected. No changes to adapter power, global pairability, default pairing agent, or existing integrations. Reconnection after disconnect may require a new advertising window; target selection persists. Not a production remote. If registration fails, stop the HID service and use existing control integrations.
