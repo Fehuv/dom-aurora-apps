@@ -1,0 +1,82 @@
+import asyncio
+import http.client
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from aurora_bt_remote import web
+
+
+TOKEN = "example-token-for-tests-00000000000"
+
+
+class EndpointTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.remote = SimpleNamespace(
+            settings=SimpleNamespace(remote_token=TOKEN),
+            lock=asyncio.Lock(),
+            status=AsyncMock(return_value={"ok": True, "tv": {"connected": True}}),
+            remote_status=AsyncMock(return_value={"ok": True, "ready_keys": ["up"]}),
+            action=AsyncMock(return_value={"ok": True}),
+        )
+        self.server = web.serve(self.remote, asyncio.get_running_loop(), ("127.0.0.1", 0))
+        self.addAsyncCleanup(self.close)
+
+    async def close(self):
+        await asyncio.to_thread(self.server.shutdown)
+        self.server.server_close()
+
+    async def request(self, method, path, body=None, headers=None):
+        def fetch():
+            connection = http.client.HTTPConnection(*self.server.server_address, timeout=4)
+            try:
+                connection.request(method, path, body, headers or {})
+                response = connection.getresponse()
+                return response.status, response.read()
+            finally:
+                connection.close()
+
+        return await asyncio.to_thread(fetch)
+
+    async def test_direct_requests_cannot_spoof_ingress(self):
+        status, _ = await self.request("GET", "/api/status", headers={
+            "X-Forwarded-For": web.SUPERVISOR_INGRESS,
+            "X-Ingress-Path": "/api/hassio_ingress/synthetic",
+            "Authorization": f"Bearer {TOKEN}",
+        })
+        self.assertEqual(status, 403)
+        self.remote.status.assert_not_called()
+
+    async def test_remote_stays_disabled_without_token(self):
+        self.remote.settings.remote_token = ""
+        status, _ = await self.request("GET", "/remote/status")
+        self.assertEqual(status, 403)
+
+    async def test_remote_token_grants_only_key_and_sanitized_status(self):
+        headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
+        self.assertEqual(await self.request("GET", "/remote/status", headers=headers),
+                         (200, b'{"ok": true, "ready_keys": ["up"]}'))
+        status, _ = await self.request("POST", "/api/pair", "{}", headers)
+        self.assertEqual(status, 403)
+        self.remote.action.assert_not_called()
+        status, _ = await self.request("POST", "/remote/key", '{"key":"up"}', headers)
+        self.assertEqual(status, 200)
+        self.remote.action.assert_awaited_once_with("key", {"key": "up"})
+
+    async def test_ingress_serves_panel_and_requires_action_header(self):
+        with patch.object(web, "SUPERVISOR_INGRESS", "127.0.0.1"):
+            status, panel = await self.request("GET", "/")
+            self.assertEqual(status, 200)
+            self.assertIn(b'src="panel.js"', panel)
+            status, _ = await self.request("GET", "/panel.js")
+            self.assertEqual(status, 200)
+            self.assertEqual(await self.request("GET", "/api/status"),
+                             (200, json.dumps(self.remote.status.return_value).encode()))
+            headers = {"Content-Type": "application/json"}
+            status, _ = await self.request("POST", "/api/pair", "{}", headers)
+            self.assertEqual(status, 403)
+            headers["X-Aurora-Action"] = "1"
+            status, _ = await self.request("POST", "/api/pair", '{"incoming":true}', headers)
+            self.assertEqual(status, 200)
+            self.remote.action.assert_awaited_once_with("pair", {"incoming": True})

@@ -1,0 +1,10 @@
+{
+  "domain": "aurora_bt_remote",
+  "name": "Aurora Bluetooth Remote",
+  "codeowners": [],
+  "documentation": "https://github.com/Fehuv/dom-aurora-apps",
+  "integration_type": "device",
+  "iot_class": "local_polling",
+  "requirements": [],
+  "version": "0.3.0"
+}
