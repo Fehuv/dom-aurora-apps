@@ -1,5 +1,5 @@
 name: DOM Aurora Bluetooth Remote
-version: '0.2.2'
+version: '0.2.3'
 slug: aurora_bt_remote
 description: Experimental opt-in BLE HID remote for kitchen TV
 arch: [aarch64, amd64]
