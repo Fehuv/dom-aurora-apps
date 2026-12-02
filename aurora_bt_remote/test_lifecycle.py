@@ -140,7 +140,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(hid.asyncio, "sleep", new=AsyncMock()):
             with self.assertRaisesRegex(RuntimeError, "не разрешил"):
                 await self.remote.start_window(incoming=True)
-        self.remote.agent_manager.call_register_agent.assert_awaited_once_with(hid.AGENT, "NoInputNoOutput")
+        self.remote.agent_manager.call_register_agent.assert_awaited_once_with(hid.AGENT + "/1", "DisplayYesNo")
         self.assertIsNone(self.remote.bus)
         self.assertFalse(self.remote.incoming_agent_registered)
 
@@ -159,12 +159,13 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.remote.start_window(incoming=True)
         self.assertEqual(self.remote.pairing_mode, "incoming")
-        agent = next(args[1] for args, kwargs in self.remote.bus.export.call_args_list if args[0]==hid.AGENT)
+        agent = self.remote.agent
+        self.remote.observe(TV_PATH, device(connected=False, paired=False, bonded=False)[hid.DEVICE])
         agent.verify(TV_PATH)
         with self.assertRaises(DBusError):
             agent.verify(OTHER_PATH)
-        await self.remote.stop_advertisement()
-        self.remote.agent_manager.call_unregister_agent.assert_awaited_once_with(hid.AGENT)
+        await self.remote.action("cancel", {})
+        self.remote.agent_manager.call_unregister_agent.assert_awaited_once_with(agent.path)
         self.assertFalse(self.remote.incoming_agent_registered)
 
     async def test_existing_bond_reconnects_with_no_pairable_window(self):
@@ -174,7 +175,8 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.remote.advertising, "reconnect")
         advertisement = self.remote.bus.export.call_args.args[1]
         self.assertFalse(advertisement.Discoverable)
-        self.assertEqual(advertisement.Timeout, 0)
+        self.assertGreater(advertisement.Timeout, 0)
+        self.assertLessEqual(advertisement.Timeout, hid.PAIR_SECONDS)
 
     async def test_pair_only_uses_selected_device_and_scoped_agent(self):
         self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(paired=False, bonded=False)
@@ -190,8 +192,10 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         await self.remote.pair_selected()
         self.remote.device_proxy.assert_awaited_once_with(TV_PATH)
         self.remote.agent_manager.call_register_agent.assert_awaited_once()
+        await self.remote.pair_task
+        self.remote.agent_manager.call_unregister_agent.assert_not_awaited()
+        await self.remote.action("cancel", {})
         self.remote.agent_manager.call_unregister_agent.assert_awaited_once()
-
 
     async def test_report_protocol_uses_android_dpad_center_and_back(self):
         await self.remote.find_tv()
@@ -241,15 +245,15 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(self.remote.pair_seconds, 0)
         self.assertEqual(self.remote.pairing_mode, "recovery")
         self.assertTrue(self.remote.advertisement.Discoverable)
-        self.remote.agent_manager.call_register_agent.assert_awaited_once_with(hid.AGENT, "NoInputNoOutput")
+        self.remote.agent_manager.call_register_agent.assert_awaited_once_with(hid.AGENT + "/1", "DisplayYesNo")
         await self.remote.maintain()
         self.assertEqual(self.remote.advertising, "recover")
         self.assertTrue(self.remote.incoming_agent_registered)
         self.remote.deadline = asyncio.get_running_loop().time() - 1
         await self.remote.maintain()
-        self.assertEqual(self.remote.advertising, "reconnect")
-        self.assertFalse(self.remote.advertisement.Discoverable)
-        self.remote.agent_manager.call_unregister_agent.assert_awaited_once_with(hid.AGENT)
+        self.assertIsNone(self.remote.advertising)
+        self.assertIsNone(self.remote.advertisement)
+        self.remote.agent_manager.call_unregister_agent.assert_awaited_once_with(hid.AGENT + "/1")
         self.assertFalse(self.remote.incoming_agent_registered)
         self.remote.gatt.assert_not_called()
 
@@ -265,6 +269,10 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         await self.remote.reconnect(visible=True)
         self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=True)
         self.remote.advertisement.Release()
+        await self.remote.find_tv()
+        self.remote.profile.references["keyboard"].read(
+            {"device": Variant("o", TV_PATH), "link": Variant("s", "LE")},
+        )
         await self.remote.maintain()
         self.assertTrue(self.remote.incoming_agent_registered)
         self.remote.deadline = asyncio.get_running_loop().time() - 1
@@ -277,14 +285,15 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
     async def test_window_expires_without_sending_pair_or_changing_adapter_properties(self):
         self.remote.adv = SimpleNamespace(call_unregister_advertisement=AsyncMock())
         self.remote.advertising = "pair"
-        self.remote.advertisement = Mock()
+        self.remote.advertisement = hid.Advertisement(self.remote, True, 1)
+        path = self.remote.advertisement.path
         self.remote.pairing_mode = "outgoing"
         self.remote.deadline = asyncio.get_running_loop().time() - 1
         self.remote.manager.call_get_managed_objects.return_value = {}
         await self.remote.maintain()
         self.assertIsNone(self.remote.advertising)
         self.assertIsNone(self.remote.pairing_mode)
-        self.remote.adv.call_unregister_advertisement.assert_awaited_once_with(hid.ADV)
+        self.remote.adv.call_unregister_advertisement.assert_awaited_once_with(path)
 
     async def test_pair_timeout_cancels_only_selected_request_and_cleans_agent(self):
         self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(paired=False, bonded=False)
@@ -298,12 +307,15 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
             call_pair=AsyncMock(side_effect=TimeoutError), call_cancel_pairing=AsyncMock(),
         )
         self.remote.device_proxy = AsyncMock(return_value=proxy)
-        with self.assertRaisesRegex(RuntimeError, "Device1.Pair"):
-            await self.remote.pair_selected()
+        await self.remote.pair_selected()
+        path = self.remote.agent.path
+        await self.remote.pair_task
+        await self.remote.maintain()
+        self.assertEqual(self.remote.window_result, "pair_timed_out")
         self.remote.device_proxy.assert_awaited_once_with(TV_PATH)
         proxy.call_cancel_pairing.assert_awaited_once()
-        self.remote.agent_manager.call_unregister_agent.assert_awaited_once_with(hid.AGENT)
-        self.remote.bus.unexport.assert_called_once_with(hid.AGENT)
+        self.remote.agent_manager.call_unregister_agent.assert_awaited_once_with(path)
+        self.remote.bus.unexport.assert_called_once_with(path)
 
     async def test_outgoing_window_starts_and_releases_own_discovery(self):
         self.remote.manager.call_get_managed_objects.return_value = {}
@@ -319,13 +331,237 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.remote.adapter_api.call_start_discovery.assert_awaited_once()
         args = self.remote.adapter_api.call_set_discovery_filter.await_args.args[0]
         self.assertEqual(args["Pattern"].value, TV)
-        self.assertEqual(args["Transport"].value, "auto")
-        await self.remote.stop_advertisement()
+        self.assertEqual(args["Transport"].value, "le")
+        await self.remote.action("cancel", {})
         self.assertFalse(self.remote.discovery_owned)
         self.remote.adapter_api.call_stop_discovery.assert_awaited_once()
         self.remote.adapter_api.call_set_discovery_filter.assert_awaited_with({})
         await self.remote.stop_discovery()
         self.remote.adapter_api.call_stop_discovery.assert_awaited_once()
+
+    def setup_incoming(self):
+        self.remote.adv = SimpleNamespace(
+            call_register_advertisement=AsyncMock(), call_unregister_advertisement=AsyncMock(),
+        )
+        self.remote.props = SimpleNamespace(call_get=AsyncMock(return_value=Variant("b", True)))
+        self.remote.agent_manager = SimpleNamespace(
+            call_register_agent=AsyncMock(), call_unregister_agent=AsyncMock(),
+        )
+
+    async def test_confirmation_accept_and_decline_are_explicit_and_single_use(self):
+        self.setup_incoming()
+        self.remote.manager.call_get_managed_objects.return_value = {}
+        await self.remote.start_window(incoming=True)
+        agent = self.remote.agent
+        self.remote.observe(TV_PATH, device(connected=False, paired=False, bonded=False)[hid.DEVICE])
+        for accept, outcome in ((True, "accepted"), (False, "declined")):
+            reply = agent.begin_confirmation(TV_PATH, 37)
+            prompt = self.remote.confirmation_status()
+            self.assertEqual(prompt["code"], "000037")
+            self.assertFalse(reply.done())
+            with self.assertRaises(RuntimeError):
+                await self.remote.action("confirm", {"id": "stale", "accept": True})
+            async with self.remote.lock:
+                await self.remote.action("confirm", {"id": prompt["id"], "accept": accept})
+            self.assertEqual(await reply, outcome)
+            self.assertIsNone(self.remote.confirmation_status())
+            with self.assertRaises(RuntimeError):
+                await self.remote.action("confirm", {"id": prompt["id"], "accept": True})
+        self.assertNotIn("000037", json.dumps(list(self.remote.history)))
+
+    async def test_confirmation_rejects_foreign_peer_and_overlapping_request(self):
+        self.setup_incoming()
+        self.remote.manager.call_get_managed_objects.return_value = {}
+        await self.remote.start_window(incoming=True)
+        agent = self.remote.agent
+        with self.assertRaises(DBusError):
+            agent.begin_confirmation(OTHER_PATH, 123456)
+        self.assertIsNone(self.remote.confirmation_status())
+        with self.assertRaises(DBusError):
+            agent.begin_confirmation(TV_PATH, 123456)
+        self.remote.observe(TV_PATH, device(connected=False, paired=False, bonded=False)[hid.DEVICE])
+        reply = agent.begin_confirmation(TV_PATH, 123456)
+        with self.assertRaises(DBusError):
+            agent.begin_confirmation(TV_PATH, 654321)
+        self.assertFalse(reply.done())
+        agent.Cancel()
+        self.assertEqual(await reply, "bluez_cancelled")
+
+    async def test_newer_device_signal_does_not_lose_fd_to_stale_snapshot(self):
+        await self.remote.find_tv()
+        report = self.remote.profile.reports["keyboard"]
+
+        async def stale_snapshot():
+            self.remote.observe(TV_PATH, {"Connected": Variant("b", True)})
+            self.addCleanup(report.acquire(TV_PATH).close)
+            self.remote.manager.call_get_managed_objects.side_effect = None
+            return {TV_PATH: device(connected=False)}
+
+        self.remote.manager.call_get_managed_objects.side_effect = stale_snapshot
+        result = await self.remote.find_tv()
+        self.assertTrue(result.connected)
+        self.assertTrue(report.ready)
+
+    async def test_visible_advertisement_is_withdrawn_before_agent_unregister(self):
+        self.setup_incoming()
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
+        await self.remote.reconnect(visible=True)
+
+        async def withdraw(path):
+            self.assertIsNotNone(self.remote.agent)
+            self.assertEqual(self.remote.pair_seconds, 0)
+
+        self.remote.adv.call_unregister_advertisement.side_effect = withdraw
+        await self.remote.action("cancel", {})
+        self.remote.adv.call_unregister_advertisement.assert_awaited_once()
+        self.remote.agent_manager.call_unregister_agent.assert_awaited_once()
+
+    async def test_address_change_revokes_pending_and_cannot_reuse_peer_path(self):
+        self.setup_incoming()
+        await self.remote.reconnect(visible=True)
+        agent = self.remote.agent
+        reply = agent.begin_confirmation(TV_PATH, 123456)
+        self.remote.observe(TV_PATH, {"Address": Variant("s", "02:00:00:00:00:02")})
+        self.assertEqual(await reply, "peer_changed")
+        self.assertIsNone(self.remote.confirmation_status())
+        with self.assertRaises(DBusError):
+            agent.begin_confirmation(TV_PATH, 123456)
+        self.remote.observe(TV_PATH, {"Address": Variant("s", TV)})
+        with self.assertRaises(DBusError):
+            agent.begin_confirmation(TV_PATH, 123456)
+        await self.remote.maintain()
+        self.assertIsNone(self.remote.agent)
+
+    async def test_confirmation_times_out_and_late_ui_request_fails(self):
+        self.setup_incoming()
+        await self.remote.reconnect(visible=True)
+        with patch.object(hid, "CONFIRM_SECONDS", 0.01):
+            reply = self.remote.agent.begin_confirmation(TV_PATH, 123456)
+        prompt = self.remote.confirmation_status()
+        self.assertEqual(await asyncio.wait_for(reply, 1), "timed_out")
+        with self.assertRaises(RuntimeError):
+            await self.remote.action("confirm", {"id": prompt["id"], "accept": True})
+
+    async def test_gatt_registration_ack_cannot_restore_state_after_bluez_loss(self):
+        self.remote.registered = False
+
+        async def obsolete_ack(*args):
+            self.remote.reset_connection("bluez_lost")
+
+        self.remote.gatt = SimpleNamespace(call_register_application=AsyncMock(side_effect=obsolete_ack))
+        with self.assertRaises(RuntimeError):
+            await self.remote.register()
+        self.assertIsNone(self.remote.bus)
+        self.assertFalse(self.remote.registered)
+
+    async def test_window_end_rejects_pending_confirmation(self):
+        self.setup_incoming()
+        await self.remote.reconnect(visible=True)
+        reply = self.remote.agent.begin_confirmation(TV_PATH, 123456)
+        self.remote.deadline = 0
+        self.remote.manager.call_get_managed_objects.reset_mock()
+        await self.remote.maintain()
+        self.remote.manager.call_get_managed_objects.assert_not_awaited()
+        self.assertEqual(await reply, "window_expired")
+        self.assertIsNone(self.remote.agent)
+
+    async def test_bluez_owner_change_discards_confirmation_and_channels(self):
+        self.setup_incoming()
+        await self.remote.reconnect(visible=True)
+        reply = self.remote.agent.begin_confirmation(TV_PATH, 123456)
+        receiver = self.remote.profile.reports["keyboard"].acquire(TV_PATH)
+        self.addCleanup(receiver.close)
+        self.remote.event(Message(
+            message_type=MessageType.SIGNAL, sender=hid.DBUS,
+            path="/org/freedesktop/DBus", interface=hid.DBUS, member="NameOwnerChanged",
+            signature="sss", body=[hid.BLUEZ, ":1.2", ":1.3"],
+        ))
+        self.assertEqual(await reply, "bluez_lost")
+        self.assertEqual(receiver.recv(8), b"")
+        self.assertIsNone(self.remote.bus)
+
+    async def test_release_from_old_advertisement_cannot_clear_new_one(self):
+        self.setup_incoming()
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
+        await self.remote.reconnect()
+        old = self.remote.advertisement
+        await self.remote.reconnect(visible=True)
+        old.Release()
+        self.assertIsNot(old, self.remote.advertisement)
+        self.assertEqual(self.remote.advertising, "recover")
+
+    async def test_new_bond_keeps_agent_until_hid_subscriptions(self):
+        self.setup_incoming()
+        self.remote.manager.call_get_managed_objects.return_value = {}
+        await self.remote.start_window(incoming=True)
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device()
+        await self.remote.maintain()
+        self.assertTrue(self.remote.incoming_agent_registered)
+        for name in ("keyboard", "consumer"):
+            self.addCleanup(self.remote.profile.reports[name].acquire(TV_PATH).close)
+        await self.remote.maintain()
+        self.assertFalse(self.remote.incoming_agent_registered)
+        self.assertIsNone(self.remote.advertising)
+
+    async def test_agent_release_cancels_pending_and_leaves_hid_registered(self):
+        self.setup_incoming()
+        await self.remote.reconnect(visible=True)
+        reply = self.remote.agent.begin_confirmation(TV_PATH, 123456)
+        self.remote.agent.Release()
+        self.assertEqual(await reply, "agent_released")
+        await self.remote.maintain()
+        self.assertFalse(self.remote.incoming_agent_registered)
+        self.assertTrue(self.remote.registered)
+        self.remote.agent_manager.call_unregister_agent.assert_not_awaited()
+
+    async def test_manual_reconnect_expires_without_replacing_advertisement(self):
+        self.setup_incoming()
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
+        await self.remote.reconnect()
+        self.remote.reconnect_deadline = 0
+        await self.remote.maintain()
+        self.assertIsNone(self.remote.advertising)
+        self.remote.adv.call_register_advertisement.assert_awaited_once()
+
+    async def test_loss_of_last_le_fd_arms_bounded_reconnect_even_with_other_bearer(self):
+        self.setup_incoming()
+        await self.remote.find_tv()
+        report = self.remote.profile.reports["keyboard"]
+        receiver = report.acquire(TV_PATH)
+        self.addCleanup(receiver.close)
+        await self.remote.maintain()
+        self.assertIsNone(self.remote.advertisement)
+        report.close()
+        await self.remote.maintain()
+        self.assertEqual(self.remote.advertising, "reconnect")
+        self.assertFalse(self.remote.advertisement.Discoverable)
+        self.assertGreater(self.remote.advertisement.Timeout, 0)
+        self.assertEqual((await self.remote.status())["ready_keys"], [])
+        self.remote.reconnect_deadline = 0
+        await self.remote.maintain()
+        self.assertIsNone(self.remote.advertisement)
+
+    async def test_connected_and_encrypted_without_fresh_subscription_never_enable_keys(self):
+        self.setup_incoming()
+        result = await self.remote.status()
+        self.assertEqual(result["phase"], "link_unverified")
+        report_ref = self.remote.profile.references["keyboard"]
+        report_ref.read({"device": Variant("o", TV_PATH), "link": Variant("s", "BR/EDR")})
+        self.assertEqual((await self.remote.status())["phase"], "link_unverified")
+        report_ref.read({"device": Variant("o", TV_PATH), "link": Variant("s", "LE")})
+        result = await self.remote.status()
+        self.assertEqual(result["phase"], "encrypted")
+        self.assertEqual(result["ready_keys"], [])
+
+    async def test_only_one_concurrent_new_window_is_armed(self):
+        self.setup_incoming()
+        self.remote.manager.call_get_managed_objects.return_value = {}
+        results = await asyncio.gather(self.remote.action("connect", {}), self.remote.action("connect", {}),
+                                       return_exceptions=True)
+        self.assertEqual(results[0], {"ok": True})
+        self.assertIsInstance(results[1], RuntimeError)
+        self.remote.agent_manager.call_register_agent.assert_awaited_once()
+        self.remote.adv.call_register_advertisement.assert_awaited_once()
 
     async def test_status_does_not_include_address_or_other_devices(self):
         self.remote.props = SimpleNamespace(call_get=AsyncMock(return_value=Variant("b", False)))

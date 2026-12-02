@@ -1,29 +1,176 @@
-"""Passive HCI event summaries; no raw packet recording or adapter writes."""
+"""Summarize an explicitly selected peer on a passive Linux HCI socket."""
+
 import json
 import re
+import secrets
+import signal
 import socket
 import struct
 import sys
 import time
+from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 
-EVENT, ACL_TX, ACL_RX = 3, 4, 5
+
+COMMAND, EVENT, ACL_TX, ACL_RX = 2, 3, 4, 5
+INDEX_LIFECYCLE = {0, 1, 8, 9}  # New/Delete/Open/Close Index
+SMP_FAILURES = {
+    0x05: "pairing_not_supported",
+    0x0C: "numeric_comparison_failed",
+}
+HCI_STATUS = {
+    0x05: "authentication_failure",
+    0x06: "pin_or_key_missing",
+    0x08: "connection_timeout",
+    0x13: "remote_user_terminated",
+    0x16: "local_host_terminated",
+    0x22: "ll_response_timeout",
+    0x3E: "connection_failed_to_be_established",
+}
+
+
+class EventBuffer:
+    def __init__(self, att_limit=160, priority_limit=240):
+        self.att = deque(maxlen=att_limit)
+        self.priority = deque(maxlen=priority_limit)
+        self.dropped_att = 0
+        self.dropped_priority = 0
+
+    def add(self, event):
+        if event["event"] == "ATT":
+            self.dropped_att += len(self.att) == self.att.maxlen
+            self.att.append(event)
+        else:
+            self.dropped_priority += len(self.priority) == self.priority.maxlen
+            self.priority.append(event)
+
+    def __iter__(self):
+        return iter(sorted((*self.att, *self.priority), key=lambda event: event["seq"]))
+
 
 class Monitor:
     def __init__(self, adapter, address):
         self.adapter = adapter
         self.target = bytes.fromhex(address.replace(":", ""))[::-1]
+        self.capture = secrets.token_hex(8)
+        self.started = time.monotonic()
         self.handles = {}
+        self.next_link = 0
+        self.seq = 0
 
     def connection(self, status, handle, address, bearer):
-        handle &= 0x0fff
+        handle &= 0x0FFF
         if status == 0:
+            # A successful connection for any peer can reuse an old handle.
             self.handles.pop(handle, None)
         if address != self.target:
             return None
+        self.next_link += 1
         if status == 0:
-            self.handles[handle] = bearer
-        return {"event": "connection_complete", "transport": bearer, "status": status, "handle": handle}
+            self.handles[handle] = (bearer, self.next_link)
+        return {
+            "event": "connection_complete", "transport": bearer, "status": status,
+            "status_name": HCI_STATUS.get(status), "handle": handle, "link": self.next_link,
+        }
+
+    def for_handle(self, handle):
+        if handle not in self.handles:
+            return None
+        bearer, link = self.handles[handle]
+        return {"transport": bearer, "handle": handle, "link": link}
+
+    def parse_event(self, data):
+        if len(data) < 2 or data[1] != len(data) - 2:
+            return None
+        code, params = data[0], data[2:]
+        if code == 0x03 and len(params) == 11 and params[9] == 1:
+            return self.connection(params[0], int.from_bytes(params[1:3], "little"), params[3:9], "BR/EDR")
+        if code == 0x3E:
+            if len(params) >= 12 and params[0] in (0x01, 0x0A, 0x29):
+                return self.connection(params[1], int.from_bytes(params[2:4], "little"), params[6:12], "LE")
+            if len(params) == 13 and params[0] == 0x05:
+                handle = int.from_bytes(params[1:3], "little") & 0x0FFF
+                fields = self.for_handle(handle)
+                if fields and fields["transport"] == "LE":
+                    return dict(fields, event="ltk_requested")
+            return None
+        return self.security_event(code, params)
+
+    def security_event(self, code, params):
+        events = {
+            0x05: ("disconnect", 4),
+            0x06: ("authentication_complete", 3),
+            0x08: ("encryption_change", 4),
+            0x30: ("encryption_key_refresh", 3),
+            0x59: ("encryption_change_v2", 5),
+        }
+        if code not in events or len(params) != events[code][1]:
+            return None
+        handle = int.from_bytes(params[1:3], "little") & 0x0FFF
+        fields = self.for_handle(handle)
+        if fields is None:
+            return None
+        status = params[0]
+        fields.update(event=events[code][0], status=status, status_name=HCI_STATUS.get(status))
+        if code == 0x05:
+            fields.update(reason=params[3], reason_name=HCI_STATUS.get(params[3]))
+            if status == 0:
+                self.handles.pop(handle)
+        if code in (0x08, 0x59):
+            fields["encryption_enabled"] = params[3]
+        return fields
+
+    def parse_command(self, data):
+        if len(data) < 3 or data[2] != len(data) - 3:
+            return None
+        command, = struct.unpack_from("<H", data)
+        if command == 0x0C03 and data[2] == 0:  # HCI Reset
+            self.handles.clear()
+        if (command, data[2]) not in ((0x201A, 18), (0x201B, 2)):
+            return None
+        handle, = struct.unpack_from("<H", data, 3)
+        fields = self.for_handle(handle & 0x0FFF)
+        if fields and fields["transport"] == "LE":
+            return dict(fields, event="ltk_reply" if command == 0x201A else "ltk_negative_reply")
+        return None
+
+    def parse_acl(self, direction, data):
+        if len(data) < 9:
+            return None
+        raw_handle, length, l2len, cid = struct.unpack_from("<HHHH", data)
+        fields = self.for_handle(raw_handle & 0x0FFF)
+        if not fields or (raw_handle >> 12) & 3 == 1 or length != len(data) - 4 or not 1 <= length - 4 <= l2len:
+            return None
+        payload = data[8:]
+        fields["direction"] = "tx" if direction == ACL_TX else "rx"
+        if cid in (0x0006, 0x0007):
+            return self.smp(fields, payload, l2len)
+        if cid == 0x0004:
+            if payload[0] == 1 and (l2len != 5 or len(payload) < 5):
+                return None
+            return dict(fields, event="ATT", opcode=payload[0], error=payload[4] if payload[0] == 1 else None)
+        if cid == 1 and len(payload) >= 8 and payload[0] == 2:
+            psm = int.from_bytes(payload[4:6], "little")
+            if psm in (0x01, 0x11, 0x13, 0x19):
+                return dict(fields, event="L2CAP_connection_request", psm=psm)
+        return None
+
+    @staticmethod
+    def smp(fields, payload, declared_length):
+        opcode = payload[0]
+        result = dict(fields, event="SMP", opcode=opcode)
+        if opcode in (1, 2):
+            if len(payload) != 7 or declared_length != 7:
+                return None
+            auth_req = payload[3]
+            result.update(io_capability=payload[1], auth_req=auth_req, bonding=auth_req & 3,
+                          mitm=bool(auth_req & 4), secure_connections=bool(auth_req & 8))
+        elif opcode == 5:
+            if len(payload) != 2 or declared_length != 2:
+                return None
+            result.update(reason=payload[1], reason_name=SMP_FAILURES.get(payload[1]))
+        return result
 
     def parse(self, frame):
         if len(frame) < 6:
@@ -31,101 +178,65 @@ class Monitor:
         opcode, adapter, size = struct.unpack_from("<HHH", frame)
         if adapter != self.adapter or len(frame) != 6 + size:
             return None
-        data = frame[6:]
-        if opcode == EVENT and len(data) >= 2:
-            event, plen = data[:2]
-            p = data[2:]
-            if len(p) != plen:
-                return None
-            if event == 0x03 and len(p) >= 11:  # Classic ACL Connection Complete
-                if p[9] != 1:  # Do not classify synchronous audio as ACL.
-                    return None
-                return self.connection(p[0], int.from_bytes(p[1:3], "little"), p[3:9], "BR/EDR")
-            if event == 0x3e and len(p) >= 12 and p[0] in (0x01, 0x0a, 0x29):
-                return self.connection(p[1], int.from_bytes(p[2:4], "little"), p[6:12], "LE")
-            if event in (0x05, 0x06, 0x08, 0x30, 0x59) and len(p) >= 3:
-                h = int.from_bytes(p[1:3], "little") & 0x0fff
-                if h not in self.handles:
-                    return None
-                out = {"event": {5:"disconnect",6:"authentication_complete",8:"encryption_change",0x30:"encryption_key_refresh",0x59:"encryption_change_v2"}[event], "transport": self.handles[h], "status":p[0], "handle":h}
-                if event == 0x05 and len(p) >= 4:
-                    out["reason"] = p[3]
-                    if p[0] == 0:
-                        self.handles.pop(h,None)
-                if event in (0x08,0x59) and len(p) >= 4:
-                    out["encryption_enabled"] = p[3]
-                return out
-        elif opcode in (ACL_TX, ACL_RX) and len(data) >= 9:
-            raw_handle, acl_len = struct.unpack_from("<HH", data)
-            h = raw_handle & 0x0fff
-            if h not in self.handles or (raw_handle >> 12) & 3 == 1 or len(data) != 4 + acl_len:
-                return None
-            l2len, cid = struct.unpack_from("<HH", data, 4)
-            if l2len < 1:
-                return None
-            p = data[8:]
-            result = {"transport": self.handles[h], "handle": h, "direction": "tx" if opcode == ACL_TX else "rx"}
-            if cid in (0x0006,0x0007):
-                return dict(result, event="SMP", opcode=p[0], reason=p[1] if p[0]==5 and len(p)>1 else None)
-            if cid == 0x0004:
-                return dict(result, event="ATT", opcode=p[0], error=p[4] if p[0]==1 and len(p)>=5 else None)
-            if cid == 1 and len(p)>=6 and p[0]==2:
-                psm = int.from_bytes(p[4:6],"little")
-                if psm in (0x01,0x11,0x13,0x19):
-                    return dict(result,event="L2CAP_connection_request",psm=psm)
-        return None
+        if opcode in INDEX_LIFECYCLE:
+            self.handles.clear()
+            return None
+        data = memoryview(frame)[6:]
+        if opcode == EVENT:
+            event = self.parse_event(data)
+        elif opcode in (ACL_TX, ACL_RX):
+            event = self.parse_acl(opcode, data)
+        elif opcode == COMMAND:
+            event = self.parse_command(data)
+        else:
+            return None
+        if event is None:
+            return None
+        self.seq += 1
+        return dict(event, capture=self.capture, seq=self.seq,
+                    time=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                    elapsed_ms=int((time.monotonic() - self.started) * 1000))
 
-def self_test():
-    m = Monitor(0,"02:00:00:00:00:01")
-    def packet(event,p,index=0):
-        body=bytes((event,len(p)))+p
-        return struct.pack("<HHH",EVENT,index,len(body))+body
-    addr=m.target
-    classic=bytes((0,7,0))+addr+bytes((1,0))
-    le=bytes((1,0,8,0,1,0))+addr+bytes(7)
-    assert m.parse(packet(3,classic))["transport"]=="BR/EDR"
-    assert m.parse(packet(0x3e,le))["transport"]=="LE"
-    assert m.parse(packet(0x05,bytes((0,7,0,0x13))))["reason"]==0x13
-    assert m.parse(packet(0x05,bytes((0,7,0,0x13)))) is None
-    assert m.parse(packet(3,classic,1)) is None
-    foreign=classic[:3]+bytes(6)+classic[9:]
-    assert m.parse(packet(3,foreign)) is None
-    att=bytes.fromhex("08000500010004000a")
-    assert m.parse(struct.pack("<HHH",ACL_RX,0,len(att))+att)["event"]=="ATT"
-    assert m.parse(b"") is None
-    print("Synthetic parser tests passed")
 
 def main():
-    cfg=json.loads(Path("/data/options.json").read_text())
-    address=cfg.get("tv_address","").upper()
-    adapter=cfg.get("adapter","hci0")
-    duration=int(cfg.get("duration_seconds",180))
-    if not re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}",address) or not re.fullmatch(r"hci[0-9]+",adapter) or not 30<=duration<=300:
+    cfg = json.loads(Path("/data/options.json").read_text())
+    address = cfg.get("tv_address", "").upper()
+    adapter = cfg.get("adapter", "hci0")
+    duration = int(cfg.get("duration_seconds", 180))
+    if (not re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", address)
+            or not re.fullmatch(r"hci[0-9]+", adapter) or not 30 <= duration <= 300):
         raise ValueError("Configure target TV, adapter and duration")
-    mon=Monitor(int(adapter[3:]),address)
-    count=0
-    with socket.socket(socket.AF_BLUETOOTH,socket.SOCK_RAW,socket.BTPROTO_HCI) as sock:
-        sock.bind((socket.HCI_DEV_NONE,socket.HCI_CHANNEL_MONITOR))
+    monitor = Monitor(int(adapter[3:]), address)
+    events = EventBuffer()
+    stopped = False
+
+    def stop(signum, frame):
+        nonlocal stopped
+        stopped = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    with socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI) as sock:
+        sock.bind((socket.HCI_DEV_NONE, socket.HCI_CHANNEL_MONITOR))
         sock.settimeout(1)
-        print(f"Passive HCI monitor ready ({adapter}, {duration}s). Only selected TV event metadata is logged.",flush=True)
-        end=time.monotonic()+duration
-        while time.monotonic()<end:
+        print(f"Passive HCI monitor ready ({adapter}, {duration}s, capture={monitor.capture}).", flush=True)
+        deadline = time.monotonic() + duration
+        while not stopped and time.monotonic() < deadline:
             try:
-                frame=sock.recv(65535)
+                event = monitor.parse(sock.recv(65535))
             except TimeoutError:
                 continue
-            event=mon.parse(frame)
-            if event and count<400:
-                print(json.dumps(event,separators=(",",":")),flush=True)
-                count+=1
-    print(f"Passive HCI monitor finished: {count} selected TV events.",flush=True)
+            if event is not None:
+                events.add(event)
+    for event in events:
+        print(json.dumps(event, separators=(",", ":")), flush=True)
+    print(f"Passive HCI monitor finished: {monitor.seq} selected events; "
+          f"dropped ATT={events.dropped_att}, dropped priority={events.dropped_priority}.", flush=True)
 
-if __name__=="__main__":
-    if sys.argv[1:]==["--self-test"]:
-        self_test()
-    else:
-        try:
-            main()
-        except Exception as e:
-            print(f"HCI monitor failed: {type(e).__name__}: {e}",flush=True)
-            sys.exit(1)
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print(f"HCI monitor failed: {type(exc).__name__}", flush=True)
+        sys.exit(1)

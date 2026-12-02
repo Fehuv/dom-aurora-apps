@@ -10,29 +10,30 @@
   button:disabled { opacity: .5; }
   .row { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
   .pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; max-width: 240px; margin: 16px auto; }
+  #confirmation-code { font: 700 1.8rem ui-monospace, monospace; letter-spacing: .14em; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
 <main>
   <h1>Aurora TV Remote</h1>
   <p id="state" role="status">Проверка Bluetooth…</p>
-  <details open>
-    <summary>Сопряжение и переподключение</summary>
-    <p>Укажите проверенный Bluetooth-адрес телевизора в настройках дополнения. Откройте окно поиска и выберите «Пульт и аксессуары» → «Добавить устройство» на ТВ.</p>
+  <section aria-label="Подключение пульта">
+    <p id="step"></p>
+    <p id="pairing-result" role="status" hidden></p>
     <div class="row">
-      <button data-action="register">Проверить HID</button>
-      <button data-action="pair">Открыть окно · 120 с</button>
-      <button data-action="pair_selected">Сопрячь выбранный ТВ</button>
-      <button data-action="reconnect">Переподключение</button>
-      <button data-action="reconnect" data-visible="true">Восстановить сопряжение · 120 с</button>
-      <button data-action="reconnect" data-refresh="true">Обновить GATT</button>
-      <button data-action="stop">Остановить HID</button>
+      <button data-action="connect" disabled>Подключить пульт</button>
+      <button data-action="reconnect" data-visible="true" hidden disabled>Восстановить пару</button>
+      <button data-action="cancel" hidden disabled>Закрыть окно</button>
     </div>
-    <details>
-      <summary>Входящее сопряжение · агент Aurora</summary>
-      <p>Aurora регистрирует ограниченный агент до появления пульта в поиске ТВ. Штатный агент принудительно не заменяется. Нажмите «Входящее окно», затем выберите Aurora TV Remote на телевизоре.</p>
-      <button data-action="pair" data-incoming="true">Входящее окно · 120 с</button>
-    </details>
-  </details>
+    <section id="confirmation" aria-labelledby="confirmation-title" hidden>
+      <h2 id="confirmation-title">Сравните числа</h2>
+      <p>Убедитесь, что на выбранном ТВ показано то же число. Если числа совпадают, подтвердите на обоих экранах. Если числа отличаются или на ТВ числа нет, отклоните запрос.</p>
+      <p><strong id="confirmation-code"></strong> <span id="confirmation-time"></span></p>
+      <div class="row">
+        <button id="approve" disabled>Числа совпадают</button>
+        <button id="decline" disabled>Отклонить</button>
+      </div>
+    </section>
+  </section>
   <div class="pad" aria-label="Навигация">
     <span></span><button data-key="up" aria-label="Вверх" disabled>▲</button><span></span>
     <button data-key="left" aria-label="Влево" disabled>◀</button><button data-key="ok" disabled>OK</button><button data-key="right" aria-label="Вправо" disabled>▶</button>
@@ -48,6 +49,10 @@
   <p id="message" aria-live="polite"></p>
   <details>
     <summary>Диагностика Bluetooth</summary>
+    <div class="row">
+      <button data-action="reconnect" data-refresh="true" disabled>Обновить GATT после отключения ТВ</button>
+      <button data-action="stop">Остановить HID</button>
+    </div>
     <pre id="diagnostics"></pre>
   </details>
 </main>

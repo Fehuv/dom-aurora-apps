@@ -103,7 +103,9 @@ class Characteristic(ServiceInterface):
         if "encrypt-read" not in self.flags:
             raise DBusError("org.bluez.Error.NotPermitted", "Read denied")
         self.profile.log(f"GATT read {self.label}")
-        return read_slice(self.value, options)
+        result = read_slice(self.value, options)
+        self.profile.observe_encrypted(options)
+        return result
 
     @method()
     def WriteValue(self, value: 'ay', options: 'a{sv}'):
@@ -124,6 +126,7 @@ class Characteristic(ServiceInterface):
             self.profile.protocol = value[0]
         if self.label == "control":
             self.profile.suspended = value[0] == 0
+        self.profile.observe_encrypted(options)
         self.profile.log(f"GATT write {self.label}")
 
 
@@ -168,6 +171,7 @@ class InputReport(Characteristic):
         self.channel = sender
         self.loop = asyncio.get_running_loop()
         self.loop.add_reader(sender.fileno(), self.close)
+        self.profile.encrypted_le = True
         self.profile.log(f"GATT subscribed {self.label}")
         return receiver
 
@@ -176,6 +180,9 @@ class InputReport(Characteristic):
             self.loop.remove_reader(self.channel.fileno())
             self.channel.close()
             self.channel = None
+            if not any(report.ready for report in self.profile.reports.values()):
+                self.profile.encrypted_le = False
+                self.profile.log("Last selected LE notification channel closed")
         self.value = bytes(self.size)
 
     def send(self, channel, value):
@@ -216,7 +223,9 @@ class ReportReference(ServiceInterface):
     def read(self, options):
         self.profile.authorize(option(options, "device", "o", "/"))
         self.profile.log("GATT read Report Reference")
-        return read_slice(self.value, options)
+        result = read_slice(self.value, options)
+        self.profile.observe_encrypted(options)
+        return result
 
 
 class Profile:
@@ -225,6 +234,7 @@ class Profile:
         self.log = log
         self.protocol = 1
         self.suspended = False
+        self.encrypted_le = False
         self.objects = {SERVICE: Service(0x1812)}
         self.characteristics = {}
         self.reports = {}
@@ -279,9 +289,21 @@ class Profile:
             report.close()
         self.protocol = 1
         self.suspended = False
+        self.encrypted_le = False
         self.characteristics["protocol"].value = b'\x01'
         for label in ("control", "leds", "boot_leds"):
             self.characteristics[label].value = b'\x00'
+
+    def observe_encrypted(self, options):
+        # Called only after BlueZ dispatches an encrypted operation from the
+        # selected peer. Device1.Connected/ServicesResolved provide no evidence.
+        if not self.encrypted_le and option(options, "link", "s", "") == "LE":
+            self.encrypted_le = True
+            self.log("Encrypted LE GATT access observed for selected TV")
+
+    def notifications_complete(self):
+        names = ("keyboard", "consumer") if self.protocol else ("boot",)
+        return all(self.reports[name].ready for name in names)
 
     def keys_available(self):
         if self.suspended:
