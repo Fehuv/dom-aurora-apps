@@ -1,0 +1,33 @@
+name: ARM64 app builds
+
+on:
+  pull_request:
+    paths:
+      - 'aurora_bt_remote/**'
+      - 'aurora_hci_monitor/**'
+      - 'custom_components/**'
+      - 'tests/**'
+      - '.github/workflows/arm64.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check architecture
+        run: test "$(uname -m)" = aarch64
+      - name: Build and test Bluetooth Remote
+        run: docker build --platform linux/arm64 --progress plain aurora_bt_remote
+      - name: Build and test HCI Monitor
+        run: docker build --platform linux/arm64 --progress plain aurora_hci_monitor
+      - name: Test D-Bus and HTTP locally
+        run: |
+          python3 -m venv /tmp/aurora-venv
+          /tmp/aurora-venv/bin/pip install dbus-next==0.2.3
+          /tmp/aurora-venv/bin/python -m unittest discover -s tests -v
+          node --check aurora_bt_remote/panel.js
