@@ -1,0 +1,26 @@
+send_key:
+  name: Нажать кнопку Aurora
+  description: Отправляет одно действие выбранному телевизору с учётом прав пользователя Home Assistant.
+  fields:
+    command:
+      name: Команда
+      required: true
+      selector:
+        select:
+          options:
+            - up
+            - down
+            - left
+            - right
+            - ok
+            - home
+            - back
+            - menu
+            - mute
+            - play_pause
+            - next
+            - previous
+            - volume_up
+            - volume_down
+            - volume_step_up
+            - volume_step_down
