@@ -29,20 +29,22 @@
 
 ### Проверка последовательности
 
-Сначала вызовите `/health` и `/v1/capabilities`. Только после успешных ответов и подтверждения `configured: true` выполните `tcp`, затем при `open` — `adb-probe` и `adb-state`. Пример выводов с локальной имитацией:
+Сначала вызовите `/health` и `/v1/capabilities`. Только после успешных ответов и подтверждения `configured: true` выполните `tcp`, затем при `open` — `adb-probe` и `adb-state`. Эту последовательность проверили в изолированной Docker-сети с имитацией ТВ:
 
 | Запрос | Пример наблюдения |
 | --- | --- |
 | `/health` | `{"status":"ok","api_version":1,"exit_status":0}` |
 | `/v1/targets/kitchen_tv/tcp` | `{"status":"open","exit_status":0}` |
 | `/v1/targets/kitchen_tv/adb-probe` | `{"status":"auth_required","exit_status":0}` |
-| `/v1/targets/kitchen_tv/adb-state` | `{"status":"observed","transport":"offline","exit_status":0}` при имитации локального ADB server |
+| `/v1/targets/kitchen_tv/adb-state` | `{"status":"server_unavailable","transport":"unknown","exit_status":1}` в штатном образе |
 
 На стороне сервера фиксированный IP берётся из локальной конфигурации. API принимает только псевдоним `kitchen_tv`, а порт закреплён в коде. Вход по имени хоста, подстановка цели или порта в запросе и переходы на другие адреса запрещены. Журнал содержит только имя операции, код результата и exit status. Адрес привязки, заголовки HTTP и содержимое кадров ADB не входят в ответы или журнал. Приложение читает собственный `options.json` при старте, сбрасывает UID/GID и обслуживает запросы без прав root. [Документация Ingress](https://contributors.home-assistant.io/apps/guides/ingress/)
 
 ## Доступ из ChatGPT
 
-В существующем Home Assistant MCP Server (Dev) `9.4.0.dev3873` вызов `ha_get_app` подтвердил, что Bluetooth Remote `0.4.0` запущен с Ingress. Из ChatGPT выполнили `ha_manage_app` с `method: GET` и документированным путём `/api/status`. Bluetooth Remote ответил HTTP 403 своей ошибкой доступа. Это подтверждает достижимость HTTP-сервиса по этому маршруту и срабатывание проверки адреса Supervisor. Сквозной доступ к API нового App предстоит проверить после согласованной установки.
+В существующем Home Assistant MCP Server (Dev) `9.4.0.dev3873` вызов `ha_get_app` подтвердил, что Bluetooth Remote `0.4.0` запущен с Ingress. Из ChatGPT выполнили `ha_manage_app` с `method: GET` и документированным путём `/api/status`. Bluetooth Remote ответил HTTP 403 своей ошибкой доступа. Это подтверждает достижимость HTTP-сервиса по этому маршруту и срабатывание проверки адреса Supervisor. Исходный код этой версии подтверждает прямой запрос между контейнерами в режиме HA App. [Реализация прокси ha-mcp](https://github.com/homeassistant-ai/ha-mcp/blob/b806463d737133a72a8ca19a367a676c95f3f4d7/src/ha_mcp/tools/tools_addons.py)
+
+Сквозной доступ к API нового App предстоит проверить после согласованной установки.
 
 Если поддерживаемый режим прокси в используемой версии ha-mcp начнёт отправлять запросы через авторизованный Supervisor Ingress, первый сквозной тест — `ha_manage_app(slug=<установленный slug>, method="GET", path="/health")`. Ожидается HTTP 200 и `api_version: 1`. При 403 остановитесь на этом шаге.
 

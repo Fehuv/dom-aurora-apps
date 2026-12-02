@@ -72,13 +72,15 @@ def send(conn, payload, deadline):
     conn.sendall(payload)
 
 
-def read_exact(conn, size, deadline):
+def read_exact(conn, size, deadline, *, allow_empty_eof=False):
     data = bytearray()
     while len(data) < size:
         conn.settimeout(remaining(deadline))
         chunk = conn.recv(size - len(data))
         if not chunk:
-            raise EOFError
+            if allow_empty_eof and not data:
+                raise EOFError
+            raise InvalidReply
         data.extend(chunk)
     return bytes(data)
 
@@ -97,12 +99,10 @@ def tcp_status(target):
 
 def adb_probe(target):
     deadline = time.monotonic() + PROBE_TIMEOUT
-    received_header = False
     try:
         with connect((str(target), TV_PORT), deadline) as conn:
             send(conn, HELLO, deadline)
-            header = read_exact(conn, HEADER.size, deadline)
-            received_header = True
+            header = read_exact(conn, HEADER.size, deadline, allow_empty_eof=True)
             command, arg0, arg1, size, checksum, magic = HEADER.unpack(header)
             if magic != command ^ 0xffffffff or size > MAX_ADB_REPLY:
                 return 'invalid_reply'
@@ -119,11 +119,15 @@ def adb_probe(target):
             legacy_cnxn = command == CNXN and arg0 == ADB_MIN_VERSION
             if (checksum or legacy_cnxn) and checksum != sum(payload):
                 return 'invalid_reply'
-            if command == CNXN and not payload.startswith(b'device:'):
-                return 'invalid_reply'
+            if command == CNXN:
+                banner = payload.split(b':', 2)
+                if len(banner) != 3 or banner[0] not in (b'device', b'recovery', b'sideload', b'rescue', b'bootloader'):
+                    return 'invalid_reply'
             return status
     except EOFError:
-        return 'invalid_reply' if received_header else 'no_reply'
+        return 'no_reply'
+    except InvalidReply:
+        return 'invalid_reply'
     except ConnectionRefusedError:
         return 'refused'
     except TimeoutError:
@@ -169,7 +173,7 @@ def adb_state(target):
         return {'status': 'server_unavailable', **result}
     except TimeoutError:
         return {'status': 'timeout', **result}
-    except (InvalidReply, EOFError):
+    except InvalidReply:
         return {'status': 'invalid_reply', **result}
     except OSError:
         return {'status': 'network_error', **result}

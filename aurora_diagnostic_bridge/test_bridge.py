@@ -104,9 +104,11 @@ class ProbeTests(unittest.TestCase):
     def test_adb_rejects_bad_payloads_and_framing(self):
         packets = (
             b'HTTP/1.1 200 OK\r\n\r\nanything',
+            b'AUTH',
             adb_packet(b'AUTH', 2, payload=b'private-auth-token!!'),
             adb_packet(b'AUTH', 1, payload=b'a' * 21),
             adb_packet(b'CNXN', 0x01000000, 4096, b'other::\x00'),
+            adb_packet(b'CNXN', 0x01000000, 4096, b'device:non-banner'),
             adb_packet(b'CNXN', 0x01000000, 4096, b'device::\x00')[:-2] + b'xx',
             adb_packet(b'STLS', 0x01000000)[:20] + b'\x00' * 4,
             adb_packet(b'CNXN', 0x01000000, 4096, b'x' * 4097)[:24],
@@ -234,6 +236,15 @@ class EndpointTests(unittest.TestCase):
             self.server.target = None
             self.assertEqual(self.call(path), (409, {'status': 'target_not_configured', 'exit_status': 2}))
             tcp.assert_not_called()
+
+    def test_untrusted_peer_is_rejected_before_worker_admission(self):
+        for _ in range(web.MAX_WORKERS):
+            self.assertTrue(self.server.worker_slots.acquire(blocking=False))
+        try:
+            self.assertEqual(self.call('/health', authorized=False)[0], 403)
+        finally:
+            for _ in range(web.MAX_WORKERS):
+                self.server.worker_slots.release()
 
     def test_timeout_is_a_sanitized_diagnostic_result(self):
         with patch.object(diagnostics, 'tcp_status', return_value='timeout'):

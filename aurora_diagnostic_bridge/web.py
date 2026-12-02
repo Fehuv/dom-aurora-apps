@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import signal
 import socket
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,6 +24,12 @@ TARGET = 'kitchen_tv'
 PROBE_PREFIX = f'/v1/targets/{TARGET}/'
 PROBES = {'tcp': 'tcp_status', 'adb-probe': 'adb_probe', 'adb-state': 'adb_state'}
 OBSERVED = {'open', 'auth_required', 'tls_requested', 'adb_cnxn', 'observed'}
+FORBIDDEN_BODY = b'{"status":"forbidden","exit_status":2}'
+FORBIDDEN_REPLY = (
+    b'HTTP/1.0 403 Forbidden\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n'
+    b'X-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: '
+    + str(len(FORBIDDEN_BODY)).encode('ascii') + b'\r\n\r\n' + FORBIDDEN_BODY
+)
 
 
 class BridgeServer(ThreadingHTTPServer):
@@ -35,6 +42,15 @@ class BridgeServer(ThreadingHTTPServer):
         self.adb_client_build = adb_client_build
         self.probe_lock = Lock()
         self.worker_slots = BoundedSemaphore(MAX_WORKERS)
+
+    def verify_request(self, request, client_address):
+        if client_address[0] == SUPERVISOR_INGRESS:
+            return True
+        LOG.info('operation=request status=forbidden exit_status=2')
+        with suppress(OSError):
+            request.setblocking(False)
+            request.sendall(FORBIDDEN_REPLY)
+        return False
 
     def process_request(self, request, client_address):
         if not self.worker_slots.acquire(blocking=False):
@@ -91,9 +107,6 @@ class Handler(BaseHTTPRequestHandler):
     def parse_request(self):
         if not super().parse_request():
             return False
-        if self.client_address[0] != SUPERVISOR_INGRESS:
-            self.reply(403, 'request', 'forbidden', 2)
-            return False
         if self.command != 'GET':
             self.reply(405, 'request', 'method_not_allowed', 2)
             return False
@@ -146,7 +159,12 @@ def drop_privileges():
         os.setresuid(APP_UID, APP_UID, APP_UID)
 
 
+def stop_on_signal(_signum, _frame):
+    raise SystemExit(0)
+
+
 def main():
+    signal.signal(signal.SIGTERM, stop_on_signal)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
     try:
         # Supervisor writes options.json mode 0600. Read it once, before listening.

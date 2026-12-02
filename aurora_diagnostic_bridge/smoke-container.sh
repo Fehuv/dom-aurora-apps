@@ -69,3 +69,6 @@ with closing(http.client.HTTPConnection('127.0.0.1', 8099, timeout=2)) as conn:
     conn.request('GET', '/health', headers={'X-Forwarded-For': '172.30.32.2'})
     assert conn.getresponse().status == 403
 PY
+
+docker stop -t 2 "$container" >/dev/null
+test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
