@@ -17,7 +17,7 @@ from .diagnostics import runtime_status
 from .hogp import CHARACTERISTIC, KEYS, ROOT, Profile, option, uuid
 
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 PAIR_SECONDS = 120
 BLUEZ = "org.bluez"
 DEVICE = BLUEZ + ".Device1"
@@ -405,7 +405,7 @@ class Controller:
     async def advertise(self, mode, reset=True):
         if reset:
             await self.stop_advertisement()
-        ad = Advertisement(self, mode == "pair")
+        ad = Advertisement(self, mode in ("pair", "recover"))
         self.advertisement = ad
         self.bus.export(ADV, ad)
         try:
@@ -584,7 +584,7 @@ class Controller:
         self.refresh_pending = False
         self.log("Aurora GATT refreshed after selected TV disconnect")
 
-    async def reconnect(self, refresh=False):
+    async def reconnect(self, refresh=False, visible=False):
         self.require_target()
         await self.connect()
         tv = await self.find_tv()
@@ -592,13 +592,19 @@ class Controller:
             raise RuntimeError("Для переподключения нужен сохранённый bond выбранного ТВ")
         if refresh and tv.connected:
             raise RuntimeError("Перед обновлением GATT отключите Aurora на ТВ, сохранив bond")
-        if self.registered and not tv.connected and (refresh or self.refresh_pending):
+        # Keep the previously successful GATT registration on normal reconnect.
+        # Explicit refresh is available for a stale CCCD/cache after link recovery.
+        if self.registered and not tv.connected and refresh:
             await self.refresh_profile()
         await self.register()
-        if self.advertising != "reconnect":
+        self.reconnect_enabled = True
+        if visible:
+            await self.advertise("recover")
+            self.deadline = asyncio.get_running_loop().time() + PAIR_SECONDS
+            self.log("Bonded recovery advertisement opened for 120 seconds; bond unchanged")
+        elif self.advertising != "reconnect":
             await self.advertise("reconnect")
             self.log("Connectable, non-discoverable advertising enabled")
-        self.reconnect_enabled = True
 
     async def maintain(self):
         if not (self.advertisement or self.reconnect_enabled):
@@ -613,8 +619,18 @@ class Controller:
                 if paired:
                     await self.reconnect()
             return
+        if self.advertising == "recover":
+            if not paired:
+                await self.stop_advertisement()
+                self.log("Recovery advertisement closed because bond is missing")
+            elif self.pair_seconds:
+                return
+            else:
+                await self.reconnect()
+                self.log("Recovery window ended; normal reconnect advertising restored")
+            return
         if self.reconnect_enabled and paired:
-            if self.advertising != "reconnect" or (self.refresh_pending and not tv.connected):
+            if self.advertising != "reconnect":
                 await self.reconnect()
         elif self.advertising == "reconnect" and not paired:
             await self.stop_advertisement()
@@ -669,6 +685,7 @@ class Controller:
             "pairing_mode": self.pairing_mode, "gatt_refresh_pending": self.refresh_pending,
             "discovery_owned": self.discovery_owned,
             "incoming_agent_registered": self.incoming_agent_registered,
+            "reconnect_enabled": self.reconnect_enabled,
             "pairable": (await self.props.call_get(ADAPTER, "Pairable")).value,
             "protocol": "report" if self.profile.protocol else "boot",
             "subscribed": {name: report.ready for name, report in self.profile.reports.items()},
@@ -696,9 +713,10 @@ class Controller:
                 await self.pair_selected()
             elif action == "reconnect":
                 refresh = data.get("refresh", False)
-                if type(refresh) is not bool:
-                    raise ValueError("Некорректный режим обновления GATT")
-                await self.reconnect(refresh)
+                visible = data.get("visible", False)
+                if type(refresh) is not bool or type(visible) is not bool or (refresh and visible):
+                    raise ValueError("Некорректный режим восстановления")
+                await self.reconnect(refresh, visible)
             elif action == "stop":
                 await self.stop()
             elif action == "key":
