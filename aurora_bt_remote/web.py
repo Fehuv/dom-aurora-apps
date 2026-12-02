@@ -18,7 +18,7 @@ ASSETS = {
     "/": ("text/html; charset=utf-8", Path(__file__).with_name("panel.html")),
     "/panel.js": ("text/javascript; charset=utf-8", Path(__file__).with_name("panel.js")),
 }
-INGRESS_ACTIONS = {"register", "pair", "pair_selected", "reconnect", "stop", "key"}
+INGRESS_ACTIONS = {"register", "connect", "pair", "pair_selected", "reconnect", "confirm", "cancel", "stop", "key"}
 CONTENT_SECURITY_POLICY = (
     "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; "
     "connect-src 'self'; base-uri 'none'; frame-ancestors 'self'; form-action 'none'"
@@ -67,11 +67,14 @@ class HTTP(BaseHTTPRequestHandler):
                 return await self.controller.remote_status()
             return await self.controller.status()
 
+    async def read_confirmation(self):
+        return {"ok": True, "confirmation": self.controller.confirmation_status()}
+
     async def run_action(self, action, data, remote):
         try:
             return await self.controller.action(action, data)
         except Exception as exc:
-            if not remote:
+            if not remote and action != "confirm":
                 self.controller.error = public_error(exc)
                 self.controller.log(self.controller.error)
             raise
@@ -93,6 +96,13 @@ class HTTP(BaseHTTPRequestHandler):
         if path in ASSETS:
             content_type, asset = ASSETS[path]
             self.reply(HTTPStatus.OK, asset.read_bytes(), content_type)
+        elif path == "/api/confirmation":
+            try:
+                result = self.run_on_loop(self.read_confirmation(), timeout=3)
+            except Exception as exc:
+                self.reject(HTTPStatus.SERVICE_UNAVAILABLE, public_error(exc))
+            else:
+                self.reply(HTTPStatus.OK, result)
         elif path in {"/api/status", "/remote/status"}:
             try:
                 result = self.run_on_loop(self.read_status(remote))

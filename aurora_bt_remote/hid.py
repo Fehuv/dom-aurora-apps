@@ -2,14 +2,16 @@
 
 import asyncio
 import json
+import math
 import re
+import secrets
 import signal
-import time
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
-from dbus_next import BusType, DBusError, Message, MessageType, PropertyAccess, Variant
+from dbus_next import BusType, DBusError, Message, MessageFlag, MessageType, PropertyAccess, Variant
 from dbus_next.aio import MessageBus
 from dbus_next.service import ServiceInterface, dbus_property, method
 
@@ -17,8 +19,9 @@ from .diagnostics import runtime_status
 from .hogp import CHARACTERISTIC, KEYS, ROOT, Profile, option, uuid
 
 
-VERSION = "0.3.4"
+VERSION = "0.4.0"
 PAIR_SECONDS = 120
+CONFIRM_SECONDS = 30
 BLUEZ = "org.bluez"
 DEVICE = BLUEZ + ".Device1"
 ADAPTER = BLUEZ + ".Adapter1"
@@ -71,10 +74,13 @@ class Television:
 
 
 class Advertisement(ServiceInterface):
-    def __init__(self, owner, pairing):
+    def __init__(self, owner, pairing, timeout):
         super().__init__(BLUEZ + ".LEAdvertisement1")
         self.owner = owner
         self.pairing = pairing
+        self.path = owner.object_path(ADV)
+        self.timeout = timeout
+        self.released = False
 
     @dbus_property(access=READ)
     def Type(self) -> 's':
@@ -98,59 +104,113 @@ class Advertisement(ServiceInterface):
 
     @dbus_property(access=READ)
     def Timeout(self) -> 'q':
-        return PAIR_SECONDS if self.pairing else 0
+        return self.timeout
 
     @method()
     def Release(self):
+        self.released = True
         if self.owner.advertisement is self:
             self.owner.advertising = None
             self.owner.log("BlueZ released advertisement")
 
 
 class Agent(ServiceInterface):
-    """Agent for Device1.Pair. BlueZ may promote its first registered agent."""
+    """An address-scoped agent registered only during a user-initiated window."""
+
+    METHODS = {
+        "RequestAuthorization", "RequestConfirmation", "AuthorizeService",
+        "RequestPinCode", "DisplayPinCode", "RequestPasskey", "DisplayPasskey",
+        "Cancel", "Release",
+    }
 
     def __init__(self, owner, peer):
         super().__init__(BLUEZ + ".Agent1")
         self.owner = owner
         self.peer = peer
+        self.path = owner.object_path(AGENT)
+        self.released = False
+        self.invalidated = False
 
-    def verify(self, peer):
-        if peer != self.peer or self.owner.pair_seconds <= 0:
-            raise DBusError("org.bluez.Error.Rejected", "Pairing window or peer mismatch")
+    def verify(self, peer, operation="Verify"):
+        if peer != self.owner.target_path or self.peer not in (None, peer):
+            self.reject(operation, "foreign_or_unverified_peer")
+        if self.owner.agent is not self or self.released or self.invalidated or not self.owner.pair_seconds:
+            self.reject(operation, "window_closed")
+        self.peer = peer
+
+    def reject(self, operation, reason):
+        self.owner.log(f"Agent1.{operation} rejected: {reason}")
+        raise DBusError(BLUEZ + ".Error.Rejected", reason)
 
     @method()
     def RequestAuthorization(self, device: 'o'):
-        self.verify(device)
-        self.owner.log("Selected TV authorized by scoped agent")
+        self.verify(device, "RequestAuthorization")
+        self.owner.log("Agent1.RequestAuthorization accepted for selected TV")
 
     @method()
     def RequestConfirmation(self, device: 'o', passkey: 'u'):
-        self.verify(device)
-        raise DBusError("org.bluez.Error.Rejected", "Use system agent for numeric comparison")
+        # Export the method signature. The authenticated message handler
+        # sends the deferred reply when the operator decides or time expires.
+        raise DBusError(BLUEZ + ".Error.Rejected", "Confirmation was not dispatched")
+
+    def begin_confirmation(self, device, passkey):
+        self.verify(device, "RequestConfirmation")
+        if not 0 <= passkey <= 999999:
+            self.reject("RequestConfirmation", "invalid_code")
+        if self.owner.confirmation is not None:
+            self.reject("RequestConfirmation", "already_pending")
+        loop = asyncio.get_running_loop()
+        deadline = min(self.owner.deadline, loop.time() + CONFIRM_SECONDS)
+        reply = loop.create_future()
+        reason = "window_expired" if deadline == self.owner.deadline else "timed_out"
+        timer = loop.call_at(deadline, self.owner.finish_confirmation, reason, self)
+        self.owner.confirmation = Confirmation(self, secrets.token_urlsafe(16), passkey, deadline, reply, timer)
+        self.owner.confirmation_result = None
+        self.owner.log("Agent1.RequestConfirmation pending for selected TV")
+        return reply
 
     @method()
     def AuthorizeService(self, device: 'o', service: 's'):
-        self.verify(device)
+        self.verify(device, "AuthorizeService")
         if service.lower() != uuid(0x1812):
-            raise DBusError("org.bluez.Error.Rejected", "Only HID is allowed")
+            self.reject("AuthorizeService", "non_hid_service")
+        self.owner.log("Agent1.AuthorizeService accepted for HID")
 
     @method()
     def Cancel(self):
-        self.owner.log("BlueZ cancelled pairing")
+        self.owner.log("Agent1.Cancel")
+        self.owner.finish_confirmation("bluez_cancelled", self)
 
     @method()
     def Release(self):
-        pass
+        self.released = True
+        self.owner.log("Agent1.Release")
+        self.owner.finish_confirmation("agent_released", self)
 
+
+@dataclass(repr=False)
+class Confirmation:
+    agent: Agent
+    request_id: str
+    code: int
+    deadline: float
+    reply: asyncio.Future
+    timer: asyncio.TimerHandle
 
 class ManagedBus(MessageBus):
+    def __init__(self, **kwargs):
+        self.pending_fds = set()
+        super().__init__(**kwargs)
+
     def _finalize(self, err=None):
         # dbus-next 0.2.3 unregisters event-loop handlers but leaves file
         # wrappers open. Releasing them here avoids buildup on BlueZ restarts.
         try:
             super()._finalize(err)
         finally:
+            for receiver in self.pending_fds:
+                receiver.close()
+            self.pending_fds.clear()
             self._stream.close()
             self._sock.close()
 
@@ -161,7 +221,7 @@ class Controller:
         self.adapter = f"/org/bluez/{settings.adapter}"
         self.adapter_status = {}
         self.discovery_owned = False
-        self.incoming_agent_registered = False
+        self.agent = None
         self.bus = None
         self.bluez_owner = None
         self.registered = False
@@ -169,23 +229,75 @@ class Controller:
         self.advertisement = None
         self.deadline = 0
         self.pairing_mode = None
+        self.window_result = None
+        self.confirmation = None
+        self.confirmation_result = None
+        self.pair_task = None
+        self.pair_proxy = None
+        self.object_counter = 0
+        self.peer_revision = 0
+        self.reconnect_deadline = 0
+        self.was_ready = False
+        self.resume_on_loss = False
         self.target_path = None
         self.tv_connected = False
         self.refresh_pending = False
         self.error = None
-        self.reconnect_enabled = settings.auto_reconnect
+        self.auto_reconnect = settings.auto_reconnect
         self.lock = asyncio.Lock()
         self.history = deque(maxlen=48)
         self.profile = Profile(self.accepts_peer, self.log)
         self.runtime = runtime_status()
 
     def log(self, event):
-        self.history.append({"time": time.strftime("%H:%M:%S"), "event": event})
+        self.history.append({"time": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), "event": event})
         print(event, flush=True)
 
     @property
     def pair_seconds(self):
         return max(0, self.deadline - asyncio.get_running_loop().time())
+
+    @property
+    def incoming_agent_registered(self):
+        return self.agent is not None and not self.agent.released and self.pairing_mode != "outgoing"
+
+    @property
+    def reconnect_enabled(self):
+        return self.auto_reconnect or self.reconnect_deadline > asyncio.get_running_loop().time()
+
+    def object_path(self, base):
+        self.object_counter += 1
+        return f"{base}/{self.object_counter}"
+
+    def finish_confirmation(self, reason, agent=None):
+        pending = self.confirmation
+        if pending is None or (agent is not None and agent is not pending.agent):
+            return
+        self.confirmation = None
+        pending.timer.cancel()
+        self.confirmation_result = reason
+        self.log(f"Agent1.RequestConfirmation result: {reason}")
+        if not pending.reply.done():
+            pending.reply.set_result(reason)
+
+    def confirmation_status(self):
+        pending = self.confirmation
+        if pending is None:
+            return None
+        remaining = min(pending.deadline, self.deadline) - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return None
+        return {"id": pending.request_id, "code": f"{pending.code:06d}", "seconds": math.ceil(remaining),
+                "remaining_ms": int(remaining * 1000)}
+
+    def confirm(self, data):
+        request_id, accept = data.get("id"), data.get("accept")
+        if not isinstance(request_id, str) or type(accept) is not bool:
+            raise ValueError("Некорректное решение о сопряжении")
+        prompt = self.confirmation_status()
+        if prompt is None or prompt["id"] != request_id:
+            raise RuntimeError("Запрос подтверждения уже закрыт")
+        self.finish_confirmation("accepted" if accept else "declined")
 
     def accepts_peer(self, path):
         return self.registered and self.target_path is not None and path == self.target_path
@@ -209,39 +321,46 @@ class Controller:
         try:
             await bus.connect()
             self.bluez_owner, = await self.bus_call(bus, "GetNameOwner", "s", [BLUEZ])
-            bus.add_message_handler(self.event)
+            self.bus = bus
+            bus.add_message_handler(lambda message: self.event(message) if self.bus is bus else False)
             for rule in (
                 "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties'",
                 "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager'",
                 "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'",
             ):
                 await self.bus_call(bus, "AddMatch", "s", [rule])
-            self.manager = await self.interface(bus, "/", OBJECTS)
+            destination = self.bluez_owner
+            current_owner, = await self.bus_call(bus, "GetNameOwner", "s", [BLUEZ])
+            if self.bus is not bus or current_owner != destination:
+                raise RuntimeError("BlueZ перезапустился во время подключения")
+            self.manager = await self.interface(bus, "/", OBJECTS, destination)
             objects = await self.manager.call_get_managed_objects()
             adapter = objects.get(self.adapter, {})
             if not all(BLUEZ + "." + name in adapter for name in ("GattManager1", "LEAdvertisingManager1", "Adapter1")):
                 raise RuntimeError("На выбранном адаптере нет GATT или LE Advertising Manager")
-            intro = await bus.introspect(BLUEZ, self.adapter)
-            proxy = bus.get_proxy_object(BLUEZ, self.adapter, intro)
+            intro = await bus.introspect(destination, self.adapter)
+            proxy = bus.get_proxy_object(destination, self.adapter, intro)
             self.gatt = proxy.get_interface(BLUEZ + ".GattManager1")
             self.adv = proxy.get_interface(BLUEZ + ".LEAdvertisingManager1")
             self.props = proxy.get_interface(PROPERTIES)
             self.adapter_api = proxy.get_interface(ADAPTER)
-            self.agent_manager = await self.interface(bus, "/org/bluez", BLUEZ + ".AgentManager1")
-            self.bus = bus
+            self.agent_manager = await self.interface(bus, "/org/bluez", BLUEZ + ".AgentManager1", destination)
+            if self.bus is not bus:
+                raise RuntimeError("BlueZ перезапустился во время подключения")
         except BaseException:
             bus.disconnect()
             bus._finalize()
-            self.bluez_owner = None
+            if self.bus is bus:
+                self.reset_connection()
             raise
 
     @staticmethod
-    async def interface(bus, path, interface):
-        intro = await bus.introspect(BLUEZ, path)
-        return bus.get_proxy_object(BLUEZ, path, intro).get_interface(interface)
+    async def interface(bus, path, interface, destination):
+        intro = await bus.introspect(destination, path)
+        return bus.get_proxy_object(destination, path, intro).get_interface(interface)
 
     async def device_proxy(self, path):
-        return await self.interface(self.bus, path, DEVICE)
+        return await self.interface(self.bus, path, DEVICE, self.bluez_owner)
 
     def event(self, message):
         if message.message_type == MessageType.METHOD_CALL:
@@ -250,7 +369,7 @@ class Controller:
             return False
         if message.sender == DBUS and message.member == "NameOwnerChanged":
             if message.body[:2] == [BLUEZ, self.bluez_owner]:
-                self.reset_connection()
+                self.reset_connection("bluez_lost")
                 self.log("BlueZ owner changed")
             return False
         if message.sender != self.bluez_owner:
@@ -261,16 +380,18 @@ class Controller:
         elif message.interface == OBJECTS and message.member == "InterfacesRemoved":
             path, interfaces = message.body
             if path == self.target_path and DEVICE in interfaces:
-                self.target_path = None
-                self.profile.reset()
+                self.select_peer(None, "peer_removed")
                 self.log("Selected TV removed by BlueZ")
         elif message.interface == PROPERTIES and message.member == "PropertiesChanged":
-            interface, changes, _ = message.body
+            interface, changes, invalidated = message.body
             if interface == DEVICE:
-                self.observe(message.path, changes)
+                if message.path == self.target_path and "Address" in invalidated:
+                    self.select_peer(None)
+                else:
+                    self.observe(message.path, changes)
             elif interface == ADAPTER and message.path == self.adapter:
                 if changes.get("Powered") == Variant("b", False):
-                    self.profile.reset()
+                    self.reset_connection("adapter_powered_off")
         return False
 
     def observe(self, path, changes):
@@ -278,14 +399,14 @@ class Controller:
             return
         if self.is_selected(changes):
             if self.target_path != path:
-                self.profile.reset()
-                self.target_path = path
+                self.select_peer(path)
                 self.log("Selected TV visible to BlueZ")
         if path != self.target_path:
             return
+        if changes.keys() & {"Address", "Connected", "Paired", "Bonded", "ServicesResolved"}:
+            self.peer_revision += 1
         if "Address" in changes and not self.is_selected(changes):
-            self.target_path = None
-            self.profile.reset()
+            self.select_peer(None)
             return
         if "Connected" in changes:
             self.track_connection(changes["Connected"].value)
@@ -296,12 +417,14 @@ class Controller:
                 self.log(f"Selected TV {key}={changes[key].value}")
 
     def handle_bluez_method(self, message):
-        if not message.path or not (message.path.startswith(ROOT + "/") or message.path in (ADV, AGENT)):
+        if not message.path or not (message.path.startswith((ROOT + "/", ADV + "/", AGENT + "/"))):
             return False
         if not (message.interface or "").startswith(BLUEZ + "."):
             return False
         if message.sender != self.bluez_owner:
             raise DBusError("org.bluez.Error.Failed", "Expected BlueZ sender")
+        if message.interface == BLUEZ + ".Agent1":
+            return self.handle_agent_method(message)
         if message.interface != CHARACTERISTIC or message.member != "AcquireNotify":
             return False
         report = self.profile.notify_paths.get(message.path)
@@ -315,15 +438,19 @@ class Controller:
             raise DBusError("org.bluez.Error.Failed", "Invalid ATT MTU")
         receiver = report.acquire(option(options, "device", "o", "/"))
         channel = report.channel
+        bus = self.bus
+        bus.pending_fds.add(receiver)
         try:
             reply = Message.new_method_return(message, "hq", [0, mtu], [receiver.fileno()])
-            sent = self.bus.send(reply)
+            sent = bus.send(reply)
         except BaseException:
+            bus.pending_fds.discard(receiver)
             receiver.close()
             report.close()
             raise
 
         def close_sender_copy(future):
+            bus.pending_fds.discard(receiver)
             receiver.close()
             if (future.cancelled() or future.exception()) and report.channel is channel:
                 report.close()
@@ -331,34 +458,101 @@ class Controller:
         sent.add_done_callback(close_sender_copy)
         return True
 
-    def reset_connection(self):
-        if self.bus is not None:
-            self.bus.disconnect()
-        self.bus = None
+    def handle_agent_method(self, message):
+        agent = self.agent
+        if agent is None or message.path != agent.path:
+            raise DBusError(BLUEZ + ".Error.Rejected", "Inactive agent")
+        member = message.member
+        if member not in Agent.METHODS:
+            return False
+        if member in {"RequestPinCode", "DisplayPinCode", "RequestPasskey", "DisplayPasskey"}:
+            agent.reject(member, "unsupported_io_method")
+        if member != "RequestConfirmation":
+            return False
+        if message.signature != "ou" or message.flags & MessageFlag.NO_REPLY_EXPECTED:
+            agent.reject(member, "invalid_call")
+        reply = agent.begin_confirmation(*message.body)
+        bus = self.bus
+
+        def send_decision(future):
+            if self.bus is not bus or not bus.connected:
+                return
+            result = future.result()
+            if result == "accepted" and (
+                self.agent is not agent or agent.released or agent.invalidated or not self.pair_seconds
+            ):
+                result = "window_closed"
+            if result == "accepted":
+                response = Message.new_method_return(message)
+            else:
+                error = "Rejected" if result == "declined" else "Canceled"
+                response = Message.new_error(message, f"{BLUEZ}.Error.{error}", result)
+            bus.send(response).add_done_callback(self.check_confirmation_reply)
+
+        reply.add_done_callback(send_decision)
+        return True
+
+    def check_confirmation_reply(self, sent):
+        if not sent.cancelled() and sent.exception() is not None:
+            self.log("Agent1.RequestConfirmation reply could not be sent")
+
+    def reset_connection(self, reason="bluez_lost"):
+        self.finish_confirmation(reason)
+        if self.pair_task is not None:
+            self.pair_task.cancel()
+        self.pair_task = self.pair_proxy = None
+        bus, self.bus = self.bus, None
+        if bus is not None:
+            bus.disconnect()
         self.bluez_owner = None
         self.discovery_owned = False
-        self.incoming_agent_registered = False
+        self.agent = None
         self.registered = False
         self.advertising = None
         self.advertisement = None
         self.deadline = 0
+        if self.pairing_mode:
+            self.window_result = reason
         self.pairing_mode = None
         self.target_path = None
         self.tv_connected = False
+        self.was_ready = False
+        self.resume_on_loss = False
         self.refresh_pending = False
         self.profile.reset()
 
     def track_connection(self, connected):
         if self.tv_connected and not connected:
             self.profile.reset()
+            self.finish_confirmation("peer_disconnected")
             self.refresh_pending = self.registered
         self.tv_connected = connected
+
+    def select_peer(self, path, reason="peer_changed"):
+        if path == self.target_path:
+            return
+        self.peer_revision += 1
+        if self.agent is not None and self.target_path is not None:
+            self.agent.invalidated = True
+            self.finish_confirmation(reason)
+        self.track_connection(False)
+        self.profile.reset()
+        self.target_path = path
 
     def is_selected(self, properties):
         return bool(self.settings.address) and option(properties, "Address", "s", "").upper() == self.settings.address
 
     async def find_tv(self):
-        objects = await self.manager.call_get_managed_objects()
+        bus = self.bus
+        for _ in range(3):
+            revision = self.peer_revision
+            objects = await self.manager.call_get_managed_objects()
+            if self.bus is not bus:
+                raise RuntimeError("Связь с BlueZ потеряна во время проверки ТВ")
+            if revision == self.peer_revision:
+                break
+        else:
+            raise RuntimeError("Состояние ТВ меняется. Повторите действие")
         adapter = objects.get(self.adapter, {})
         properties = adapter.get(ADAPTER, {})
         advertising = adapter.get(BLUEZ + ".LEAdvertisingManager1", {})
@@ -375,14 +569,13 @@ class Controller:
             if path.startswith(self.adapter + "/") and DEVICE in interfaces and self.is_selected(interfaces[DEVICE])
         ]
         if len(matches) != 1:
-            self.track_connection(False)
-            self.target_path = None
-            self.profile.reset()
+            if len(matches) > 1 and self.agent is not None:
+                self.agent.invalidated = True
+                self.finish_confirmation("ambiguous_peer")
+            self.select_peer(None)
             return None
         path, fields = matches[0]
-        if self.target_path != path:
-            self.profile.reset()
-            self.target_path = path
+        self.select_peer(path)
         tv = Television(path, *(option(fields, key, "b", False) for key in
                                 ("Connected", "Paired", "Bonded", "ServicesResolved")))
         self.track_connection(tv.connected)
@@ -392,44 +585,56 @@ class Controller:
         await self.connect()
         if self.registered:
             return
+        bus = self.bus
         try:
             for path, interface in self.profile.objects.items():
-                self.bus.export(path, interface)
+                bus.export(path, interface)
             await asyncio.wait_for(self.gatt.call_register_application(ROOT, {}), 8)
+            if self.bus is not bus:
+                raise RuntimeError("BlueZ перезапустился во время регистрации HID")
         except BaseException:
-            self.reset_connection()
+            if self.bus is bus:
+                self.reset_connection()
             raise
         self.registered = True
         self.log("GATT HID registered")
 
-    async def advertise(self, mode, reset=True):
-        if reset:
-            await self.stop_advertisement()
-        ad = Advertisement(self, mode in ("pair", "recover"))
+    async def advertise(self, mode, deadline):
+        await self.stop_advertisement()
+        timeout = math.ceil(deadline - asyncio.get_running_loop().time()) if deadline else 0
+        if deadline and timeout <= 0:
+            return
+        ad = Advertisement(self, mode in ("pair", "recover"), timeout)
         self.advertisement = ad
-        self.bus.export(ADV, ad)
+        self.bus.export(ad.path, ad)
         try:
-            await asyncio.wait_for(self.adv.call_register_advertisement(ADV, {}), 8)
+            await asyncio.wait_for(self.adv.call_register_advertisement(ad.path, {}), 8)
         except BaseException:
             # A timed-out registration may have succeeded on BlueZ.
             self.reset_connection()
             raise
-        self.advertising = mode
+        if self.advertisement is ad and not ad.released:
+            self.advertising = mode
 
     async def start_discovery(self):
         # Discovery sessions and filters belong to this unique D-Bus sender.
         # Never stop another client's discovery or change adapter properties.
         if self.discovery_owned:
             return
+        bus = self.bus
         try:
             await asyncio.wait_for(self.adapter_api.call_set_discovery_filter({
-                "Transport": Variant("s", "auto"),
+                "Transport": Variant("s", "le"),
                 "Pattern": Variant("s", self.settings.address),
                 "DuplicateData": Variant("b", False),
             }), 5)
+            if self.bus is not bus:
+                raise RuntimeError("BlueZ перезапустился во время настройки поиска")
             await asyncio.wait_for(self.adapter_api.call_start_discovery(), 8)
+            if self.bus is not bus:
+                raise RuntimeError("BlueZ перезапустился во время запуска поиска")
             self.discovery_owned = True
-            self.log("Aurora target discovery started (auto transport)")
+            self.log("Aurora target discovery started (LE)")
         except BaseException:
             # A timed-out request may have succeeded; closing this sender
             # releases only its own discovery session/filter and advertisement.
@@ -448,132 +653,177 @@ class Controller:
         self.discovery_owned = False
         self.log("Aurora target discovery stopped")
 
-    async def close_incoming_agent(self):
-        if not self.incoming_agent_registered:
-            return
+    async def open_agent(self, peer):
+        agent = Agent(self, peer)
+        self.agent = agent
+        self.bus.export(agent.path, agent)
         try:
-            await asyncio.wait_for(self.agent_manager.call_unregister_agent(AGENT), 5)
+            await asyncio.wait_for(self.agent_manager.call_register_agent(agent.path, "DisplayYesNo"), 5)
+        except BaseException:
+            # A timed-out call may have registered the agent on this sender.
+            self.reset_connection()
+            raise
+        if self.agent is not agent or agent.released:
+            raise RuntimeError("BlueZ освободил агент сопряжения")
+        self.log("Scoped Agent1 registered with DisplayYesNo")
+
+    async def close_agent(self):
+        agent, self.agent = self.agent, None
+        if agent is None:
+            return
+        bus = self.bus
+        try:
+            if not agent.released:
+                await asyncio.wait_for(self.agent_manager.call_unregister_agent(agent.path), 5)
         except DBusError as exc:
-            if exc.type != "org.bluez.Error.DoesNotExist":
+            if exc.type != BLUEZ + ".Error.DoesNotExist":
                 self.reset_connection()
                 raise
         except BaseException:
             self.reset_connection()
             raise
-        self.incoming_agent_registered = False
-        self.bus.unexport(AGENT)
-        self.log("Scoped incoming agent removed")
+        if self.bus is bus:
+            bus.unexport(agent.path)
+        self.log("Scoped Agent1 removed")
 
     async def stop_advertisement(self):
-        await self.stop_discovery()
-        if self.advertisement is not None:
-            if self.advertising:
-                try:
-                    await asyncio.wait_for(self.adv.call_unregister_advertisement(ADV), 5)
-                except DBusError as exc:
-                    if exc.type != "org.bluez.Error.DoesNotExist":
-                        self.reset_connection()
-                        raise
-                except BaseException:
-                    self.reset_connection()
-                    raise
-            self.bus.unexport(ADV)
-        self.advertisement = None
+        ad, self.advertisement = self.advertisement, None
         self.advertising = None
+        if ad is None:
+            return
+        bus = self.bus
+        try:
+            if not ad.released:
+                await asyncio.wait_for(self.adv.call_unregister_advertisement(ad.path), 5)
+        except DBusError as exc:
+            if exc.type != BLUEZ + ".Error.DoesNotExist":
+                self.reset_connection()
+                raise
+        except BaseException:
+            self.reset_connection()
+            raise
+        if self.bus is bus:
+            bus.unexport(ad.path)
+
+    async def close_window(self, reason):
+        self.finish_confirmation(reason)
         self.deadline = 0
         self.pairing_mode = None
-        await self.close_incoming_agent()
+        self.window_result = reason
+        await self.stop_advertisement()
+        if self.pair_task is not None:
+            task, self.pair_task = self.pair_task, None
+            proxy, self.pair_proxy = self.pair_proxy, None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            if proxy is not None and self.bus is not None:
+                await self.cancel_outgoing(proxy)
+        await self.close_agent()
+        await self.stop_discovery()
+        self.log(f"Pairing window closed: {reason}")
 
     def require_target(self):
         if not self.settings.address:
             raise RuntimeError("Укажите проверенный Bluetooth-адрес ТВ в настройках дополнения")
 
-    async def arm_incoming(self, tv, pairing_mode, advertising_mode):
-        # A user-initiated window for one configured peer. Register the
-        # agent before advertising; never request default agent or change
-        # global adapter properties.
-        await self.stop_advertisement()
+    def require_idle_window(self):
+        if self.pairing_mode is not None:
+            raise RuntimeError("Сначала завершите текущее окно сопряжения")
+
+    async def arm_incoming(self, tv, mode):
+        # A user-initiated window for one peer. Register before advertising.
+        # With an existing system agent BlueZ may send incoming requests there.
         self.deadline = asyncio.get_running_loop().time() + PAIR_SECONDS
-        self.pairing_mode = pairing_mode
-        peer = tv.path if tv else self.adapter + "/dev_" + self.settings.address.replace(":", "_")
-        self.bus.export(AGENT, Agent(self, peer))
+        self.pairing_mode = mode
+        self.window_result = self.confirmation_result = None
+        self.reconnect_deadline = 0
+        peer = tv.path if tv else None
         try:
-            await asyncio.wait_for(self.agent_manager.call_register_agent(AGENT, "NoInputNoOutput"), 5)
-            self.incoming_agent_registered = True
-            self.log("Scoped incoming agent registered before advertising")
+            await self.open_agent(peer)
             pairable = False
             for _ in range(10):
-                pairable = (await self.props.call_get(ADAPTER, "Pairable")).value
+                pairable = (await asyncio.wait_for(self.props.call_get(ADAPTER, "Pairable"), 2)).value
                 if pairable:
                     break
                 await asyncio.sleep(.2)
             self.log(f"Incoming preflight Pairable={pairable}")
             if not pairable:
-                raise RuntimeError("BlueZ не разрешил входящее сопряжение; системные настройки не изменены")
-            await self.advertise(advertising_mode, reset=False)
+                raise RuntimeError("BlueZ не разрешил входящее сопряжение")
+            if self.advertisement is None or not self.tv_connected:
+                await self.advertise("recover" if mode == "recovery" else "pair", self.deadline)
         except BaseException:
-            self.reset_connection()
+            self.reset_connection("window_start_failed")
             raise
+        self.log(f"Pairing window opened: {mode}")
 
     async def start_window(self, incoming=False):
         self.require_target()
+        self.require_idle_window()
         await self.connect()
         tv = await self.find_tv()
         if tv and tv.bonded:
             raise RuntimeError("Bond ТВ уже сохранён. Используйте переподключение")
         await self.register()
         if incoming:
-            await self.arm_incoming(tv, "incoming", "pair")
+            await self.arm_incoming(tv, "incoming")
         else:
-            await self.advertise("pair")
             self.deadline = asyncio.get_running_loop().time() + PAIR_SECONDS
             self.pairing_mode = "outgoing"
+            self.window_result = self.confirmation_result = None
+            await self.stop_advertisement()
             await self.start_discovery()
-        self.log(f"Pairing window opened ({self.pairing_mode})")
+            self.log("Pairing window opened: outgoing")
 
     async def pair_selected(self):
-        if self.advertising != "pair" or self.pairing_mode != "outgoing" or self.pair_seconds <= 0:
-            raise RuntimeError("Откройте окно исходящего сопряжения")
+        if self.pairing_mode != "outgoing" or not self.pair_seconds or self.agent is not None:
+            raise RuntimeError("Откройте новое окно исходящего сопряжения")
         tv = await self.find_tv()
         if not tv:
             raise RuntimeError("BlueZ пока не видит выбранный ТВ. Откройте поиск на ТВ")
         if tv.paired or tv.bonded:
             raise RuntimeError("В BlueZ уже есть запись о сопряжении ТВ. Проверьте состояние bond")
-        # Release our discovery session before pairing; other clients keep theirs.
         await self.stop_discovery()
         proxy = await self.device_proxy(tv.path)
-        agent = Agent(self, tv.path)
-        self.bus.export(AGENT, agent)
+        await self.open_agent(tv.path)
+        if not tv.connected:
+            await self.advertise("pair", self.deadline)
+        self.pair_proxy = proxy
+        # Agent1 may wait for a human while Device1.Pair is in flight.
+        self.pair_task = asyncio.create_task(self.run_outgoing(self.agent, proxy))
+
+    async def cancel_outgoing(self, proxy):
         try:
-            await asyncio.wait_for(self.agent_manager.call_register_agent(AGENT, "NoInputNoOutput"), 5)
-            try:
-                await asyncio.wait_for(proxy.call_pair(), min(35, self.pair_seconds))
+            await asyncio.wait_for(proxy.call_cancel_pairing(), 4)
+        except (DBusError, asyncio.TimeoutError):
+            self.log("BlueZ did not acknowledge cancellation")
+
+    async def run_outgoing(self, agent, proxy):
+        try:
+            await asyncio.wait_for(proxy.call_pair(), self.pair_seconds)
+        except asyncio.TimeoutError:
+            if self.agent is agent:
+                self.finish_confirmation("window_expired", agent)
+                await self.cancel_outgoing(proxy)
+                if self.agent is agent:
+                    self.window_result = "pair_timed_out"
+        except Exception as exc:
+            if self.agent is agent:
+                self.window_result = "pair_failed"
+                self.log(public_error(exc))
+        else:
+            if self.agent is agent:
                 self.log("Device1.Pair completed for selected TV")
-            except asyncio.TimeoutError:
-                try:
-                    await asyncio.wait_for(proxy.call_cancel_pairing(), 4)
-                except (DBusError, asyncio.TimeoutError):
-                    self.log("BlueZ did not acknowledge cancellation")
-                raise RuntimeError("Время ожидания Device1.Pair истекло") from None
         finally:
-            if self.bus is not None:
-                try:
-                    await asyncio.wait_for(self.agent_manager.call_unregister_agent(AGENT), 5)
-                except DBusError as exc:
-                    if exc.type != "org.bluez.Error.DoesNotExist":
-                        self.reset_connection()
-                        raise
-                except BaseException:
-                    self.reset_connection()
-                    raise
-                finally:
-                    if self.bus is not None:
-                        self.bus.unexport(AGENT)
+            if self.pair_task is asyncio.current_task():
+                self.pair_task = self.pair_proxy = None
 
     async def refresh_profile(self):
-        # BlueZ retains a bonded peer's CCC values after the notification FD
-        # closes. Removing this application invalidates CCC only for its handles.
+        # A bonded client can retain CCC values after the notification FD
+        # closes. Remove only this application while the selected TV is offline.
         await self.stop_advertisement()
+        tv = await self.find_tv()
+        if tv and tv.connected:
+            raise RuntimeError("ТВ подключился до обновления GATT")
         try:
             await asyncio.wait_for(self.gatt.call_unregister_application(ROOT), 5)
             self.registered = False
@@ -589,55 +839,76 @@ class Controller:
 
     async def reconnect(self, refresh=False, visible=False):
         self.require_target()
+        self.require_idle_window()
         await self.connect()
         tv = await self.find_tv()
         if not tv or not tv.paired or not tv.bonded:
             raise RuntimeError("Для переподключения нужен сохранённый bond выбранного ТВ")
         if refresh and tv.connected:
             raise RuntimeError("Перед обновлением GATT отключите Aurora на ТВ, сохранив bond")
-        # Keep the previously successful GATT registration on normal reconnect.
-        # Explicit refresh is available for a stale CCCD/cache after link recovery.
-        if self.registered and not tv.connected and refresh:
+        if visible and self.profile.encrypted_le:
+            raise RuntimeError("Пульт уже подключён. Для восстановления сначала отключите его на ТВ")
+        if self.registered and refresh:
             await self.refresh_profile()
         await self.register()
-        self.reconnect_enabled = True
         if visible:
-            await self.arm_incoming(tv, "recovery", "recover")
-            self.log("Bonded recovery window opened for 120 seconds with scoped agent; no bond deletion")
-        elif self.advertising != "reconnect" and not tv.connected:
-            await self.advertise("reconnect")
-            self.log("Connectable, non-discoverable advertising enabled")
+            await self.arm_incoming(tv, "recovery")
+        else:
+            self.window_result = self.confirmation_result = None
+            self.reconnect_deadline = asyncio.get_running_loop().time() + PAIR_SECONDS
+            if not self.profile.encrypted_le and (not tv.connected or self.advertisement is None):
+                await self.advertise("reconnect", 0 if self.auto_reconnect else self.reconnect_deadline)
+                self.log("Connectable, non-discoverable advertising enabled")
+
+    def window_end_reason(self):
+        if not self.pairing_mode:
+            return None
+        if not self.pair_seconds:
+            return "window_expired"
+        if self.agent is not None and self.agent.released:
+            return "agent_released"
+        if self.agent is not None and self.agent.invalidated:
+            return "peer_changed"
+        if self.window_result in {"pair_failed", "pair_timed_out"}:
+            return self.window_result
+        return None
 
     async def maintain(self):
-        if not (self.advertisement or self.reconnect_enabled):
+        if reason := self.window_end_reason():
+            await self.close_window(reason)
+            return
+        if not (self.registered or self.advertisement or self.pairing_mode or self.reconnect_enabled):
             return
         await self.connect()
         tv = await self.find_tv()
-        paired = tv and tv.paired and tv.bonded
-        if self.pairing_mode == "recovery":
-            # The old bond must not end a repair window prematurely.
-            # Keep the scoped agent until the window expires, even if
-            # BlueZ releases the advertisement when the TV connects.
-            if self.pair_seconds:
-                return
-            await self.stop_advertisement()
-            self.log("Bonded recovery window ended")
-            if paired:
-                await self.reconnect()
-            return
+        bonded = bool(tv and tv.paired and tv.bonded)
+        connected = bool(tv and tv.connected)
+        keys = self.ready_keys(tv)
+        if keys:
+            self.was_ready = self.resume_on_loss = True
         if self.pairing_mode:
-            if paired or not self.pair_seconds or not self.advertising:
-                await self.stop_advertisement()
-                self.log("Pairing window closed")
-                if paired:
-                    await self.reconnect()
+            if reason := self.window_end_reason():
+                await self.close_window(reason)
+            elif keys and not self.confirmation and self.profile.notifications_complete():
+                await self.close_window("hid_ready")
+            else:
+                mode = "recover" if self.pairing_mode == "recovery" else "pair"
+                if not connected and self.agent is not None and self.advertising != mode:
+                    await self.advertise(mode, self.deadline)
             return
-        if self.reconnect_enabled and paired:
-            if self.advertising != "reconnect" and not tv.connected:
-                await self.reconnect()
-        elif self.advertising == "reconnect" and not paired:
+        if self.resume_on_loss and not self.profile.encrypted_le:
+            self.resume_on_loss = False
+            if bonded:
+                self.reconnect_deadline = asyncio.get_running_loop().time() + PAIR_SECONDS
+                self.log("Selected LE HID lost; bounded reconnect armed")
+        if self.reconnect_enabled and bonded:
+            if self.advertising != "reconnect" and not self.profile.encrypted_le:
+                await self.register()
+                await self.advertise("reconnect", 0 if self.auto_reconnect else self.reconnect_deadline)
+                self.log("Connectable, non-discoverable advertising enabled")
+        elif self.advertisement is not None:
             await self.stop_advertisement()
-            self.log("Reconnect advertisement closed because bond is missing")
+            self.log("Reconnect advertisement closed")
 
     async def send_key(self, key):
         if not isinstance(key, str) or key not in KEYS:
@@ -674,22 +945,55 @@ class Controller:
         ready = self.registered and tv and tv.connected and tv.paired and tv.bonded
         return self.profile.keys_available() if ready else []
 
+    def phase(self, tv, keys):
+        if not self.settings.address:
+            return "unconfigured"
+        if self.confirmation_status():
+            return "confirmation"
+        if keys:
+            return "ready"
+        if tv and tv.connected:
+            if any(report.ready for report in self.profile.reports.values()):
+                return "subscribed"
+            if self.profile.encrypted_le:
+                return "encrypted"
+            if not tv.bonded:
+                return "pairing"
+            return "link_lost" if self.was_ready else "link_unverified"
+        if self.pairing_mode == "outgoing":
+            return "searching" if not tv else "target_found"
+        if self.pairing_mode:
+            return "waiting_for_tv"
+        if self.advertising == "reconnect":
+            return "reconnecting"
+        if self.was_ready:
+            return "link_lost"
+        if tv and tv.bonded:
+            return "bonded"
+        return "idle"
+
     async def status(self):
         await self.connect()
         tv = await self.find_tv()
+        pairable = (await self.props.call_get(ADAPTER, "Pairable")).value
+        keys = self.ready_keys(tv)
         return {
-            "ok": True, "ready_keys": self.ready_keys(tv),
+            "ok": True, "ready_keys": keys,
             "version": VERSION, "registered": self.registered,
             "target_configured": bool(self.settings.address),
+            "phase": self.phase(tv, keys),
             "tv": {"known": bool(tv), "connected": bool(tv and tv.connected),
                    "paired": bool(tv and tv.paired), "bonded": bool(tv and tv.bonded),
+                   "encrypted_le_observed": bool(tv and tv.connected and self.profile.encrypted_le),
                    "services_resolved": bool(tv and tv.services_resolved)},
-            "advertising": self.advertising, "seconds": int(self.pair_seconds),
-            "pairing_mode": self.pairing_mode, "gatt_refresh_pending": self.refresh_pending,
+            "advertising": self.advertising, "seconds": math.ceil(self.pair_seconds),
+            "pairing_mode": self.pairing_mode, "window_result": self.window_result,
+            "confirmation_result": self.confirmation_result,
+            "gatt_refresh_pending": self.refresh_pending,
             "discovery_owned": self.discovery_owned,
             "incoming_agent_registered": self.incoming_agent_registered,
-            "reconnect_enabled": self.reconnect_enabled,
-            "pairable": (await self.props.call_get(ADAPTER, "Pairable")).value,
+            "reconnect_enabled": self.reconnect_enabled, "auto_reconnect": self.auto_reconnect,
+            "pairable": pairable,
             "protocol": "report" if self.profile.protocol else "boot",
             "subscribed": {name: report.ready for name, report in self.profile.reports.items()},
             "suspended": self.profile.suspended, "runtime": self.runtime,
@@ -699,14 +1003,31 @@ class Controller:
         }
 
     async def stop(self):
-        self.reconnect_enabled = False
-        self.reset_connection()
+        self.auto_reconnect = False
+        self.reconnect_deadline = 0
+        if self.pairing_mode:
+            await self.close_window("stopped")
+        self.reset_connection("stopped")
         self.log("HID stopped")
 
     async def action(self, action, data):
+        if action == "confirm":
+            # Confirmation state is owned by this event loop and current
+            # Agent1 generation. Never wait for a D-Bus operation or the lock.
+            self.confirm(data)
+            return {"ok": True}
         async with self.lock:
             if action == "register":
                 await self.register()
+            elif action == "connect":
+                self.require_target()
+                self.require_idle_window()
+                await self.connect()
+                tv = await self.find_tv()
+                if tv and tv.bonded:
+                    await self.reconnect()
+                else:
+                    await self.start_window(incoming=True)
             elif action == "pair":
                 incoming = data.get("incoming", False)
                 if type(incoming) is not bool:
@@ -720,6 +1041,13 @@ class Controller:
                 if type(refresh) is not bool or type(visible) is not bool or (refresh and visible):
                     raise ValueError("Некорректный режим восстановления")
                 await self.reconnect(refresh, visible)
+            elif action == "cancel":
+                if self.pairing_mode:
+                    await self.close_window("operator_cancelled")
+                else:
+                    self.reconnect_deadline = 0
+                    self.resume_on_loss = False
+                    await self.stop_advertisement()
             elif action == "stop":
                 await self.stop()
             elif action == "key":

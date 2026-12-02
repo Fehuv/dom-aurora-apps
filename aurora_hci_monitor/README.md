@@ -1,2 +1,9 @@
-# DOM Aurora HCI Monitor
-Manual, bounded passive diagnostic. Uses host network namespace and NET_RAW for Linux HCI monitor sockets. Does not send commands to the adapter, change BlueZ settings, use HCI user channel, expose HTTP ports, or save packet contents. Only connection metadata and protocol opcode/status for the exact configured address and tracked connection handles are printed. Start before connecting the target TV; existing connections or an unmatched private address may not be identified. Stop after one test. Protection stays enabled; no full_access or NET_ADMIN.
+# DOM Aurora HCI Monitor 0.2.0
+
+Временная пассивная диагностика выбранного ТВ. Укажите тот же проверенный Bluetooth-адрес и адаптер, что в Bluetooth Remote. Установите `duration_seconds` от 30 до 300 секунд, запустите монитор до подключения ТВ и дождитесь итогового журнала. Включённая защита, `host_network` и `NET_RAW` позволяют открыть мониторный сокет Linux. Приложение читает события и автоматически завершается.
+
+Метки `time` в UTC и `elapsed_ms` относятся к чтению события. `capture` обозначает запуск, `link` — отдельное соединение внутри запуска, `seq` — порядок. Идентификатор HCI handle может использоваться повторно. Запись начинается с видимого монитору Connection Complete для выбранного адреса. Уже открытые соединения и несовпавший private address могут остаться вне выборки.
+
+Журнал содержит только структурированные метаданные. Для SMP это направление, opcode, причина отказа и IO capability / AuthReq для Pairing Request/Response. Для HCI видны transport, status, disconnect reason, состояние шифрования и отметки о запросе LTK и типе ответа. Для ATT выводятся только opcode и код ошибки. Содержимое пакетов, ключи, адреса устройств и числовое подтверждение в журнал не попадают.
+
+До 160 записей ATT и до 240 прочих событий хранятся в памяти раздельно. В конце сеанса записи выводятся по порядку с числом вытесненных событий. Пропуск в выдаче ограниченного монитора оставляет событие непроверенным. [Сценарий аппаратной приёмки](../aurora_bt_remote/README.md#один-проход-аппаратной-приёмки)

@@ -3,7 +3,7 @@ import http.client
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from aurora_bt_remote import web
 
@@ -19,6 +19,7 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
             status=AsyncMock(return_value={"ok": True, "tv": {"connected": True}}),
             remote_status=AsyncMock(return_value={"ok": True, "ready_keys": ["up"]}),
             action=AsyncMock(return_value={"ok": True}),
+            confirmation_status=Mock(return_value=None),
         )
         self.server = web.serve(self.remote, asyncio.get_running_loop(), ("127.0.0.1", 0))
         self.addAsyncCleanup(self.close)
@@ -80,3 +81,23 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
             status, _ = await self.request("POST", "/api/pair", '{"incoming":true}', headers)
             self.assertEqual(status, 200)
             self.remote.action.assert_awaited_once_with("pair", {"incoming": True})
+
+    async def test_confirmation_is_ingress_only_and_available_while_controller_is_locked(self):
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        self.assertEqual((await self.request("GET", "/api/confirmation", headers=headers))[0], 403)
+        self.remote.confirmation_status.return_value = {"id": "synthetic", "code": "000042", "seconds": 10}
+        with patch.object(web, "SUPERVISOR_INGRESS", "127.0.0.1"):
+            async with self.remote.lock:
+                status, body = await self.request("GET", "/api/confirmation")
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body)["confirmation"]["code"], "000042")
+            status, body = await self.request("GET", "/api/status")
+            self.assertEqual(status, 200)
+            self.assertNotIn(b"000042", body)
+            headers = {"Content-Type": "application/json"}
+            status, _ = await self.request("POST", "/api/confirm", '{"id":"synthetic","accept":true}', headers)
+            self.assertEqual(status, 403)
+            headers["X-Aurora-Action"] = "1"
+            status, _ = await self.request("POST", "/api/confirm", '{"id":"synthetic","accept":true}', headers)
+            self.assertEqual(status, 200)
+            self.remote.action.assert_awaited_once_with("confirm", {"id": "synthetic", "accept": True})
