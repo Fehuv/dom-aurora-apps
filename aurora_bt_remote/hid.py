@@ -1,6 +1,6 @@
 import asyncio, json, os, time, threading, re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from dbus_next import Variant, DBusError, PropertyAccess
+from dbus_next import Variant, DBusError, PropertyAccess, Message, MessageType
 from dbus_next.aio import MessageBus
 from dbus_next.service import ServiceInterface, method, dbus_property
 
@@ -86,9 +86,33 @@ class Advertisement(ServiceInterface):
     @method()
     def Release(self): self.owner.advertising=False
 
+AGENT='/org/aurora/agent'
+class Agent(ServiceInterface):
+    def __init__(self, owner):
+        super().__init__('org.bluez.Agent1'); self.owner=owner
+    def verify(self,device):
+        if not self.owner.advertising or time.monotonic()>self.owner.until or device!=self.owner.expected_path:
+            raise DBusError('org.bluez.Error.Rejected','Not the selected TV or pairing window closed')
+        self.owner.log('Agent authorization for selected TV')
+    @method()
+    def Release(self): self.owner.log('Agent released')
+    @method()
+    def RequestAuthorization(self,device:'o'): self.verify(device)
+    @method()
+    def RequestConfirmation(self,device:'o',passkey:'u'):
+        self.verify(device)
+        self.owner.log('Numeric comparison requires explicit confirmation')
+        raise DBusError('org.bluez.Error.Rejected','Numeric comparison not supported in this test')
+    @method()
+    def AuthorizeService(self,device:'o',uuid:'s'):
+        self.verify(device)
+        if uuid.lower()!=UUID(0x1812): raise DBusError('org.bluez.Error.Rejected','Not HID')
+    @method()
+    def Cancel(self): self.owner.log('Pairing cancelled by BlueZ')
+
 class Controller:
     def __init__(self):
-        self.bus=None; self.registered=False; self.advertising=False; self.until=0; self.target=None; self.error=None; self.lock=asyncio.Lock(); self.objects=[]; self.reports={}; self.history=[]; self.timer=None
+        self.bus=None; self.registered=False; self.advertising=False; self.until=0; self.target=None; self.error=None; self.lock=asyncio.Lock(); self.objects=[]; self.reports={}; self.history=[]; self.timer=None; self.agent_registered=False; self.expected_path=None; self.pairable_before=None; self.previous_devices={}
         try:
             with open('/data/target.json') as f: self.target=json.load(f).get('address')
         except (OSError,ValueError): pass
@@ -108,8 +132,43 @@ class Controller:
             intro=await self.bus.introspect('org.bluez',self.adapter)
             proxy=self.bus.get_proxy_object('org.bluez',self.adapter,intro)
             self.gatt=proxy.get_interface('org.bluez.GattManager1'); self.adv=proxy.get_interface('org.bluez.LEAdvertisingManager1')
+            self.props=proxy.get_interface('org.freedesktop.DBus.Properties')
+            intro=await self.bus.introspect('org.bluez','/org/bluez')
+            self.agent_manager=self.bus.get_proxy_object('org.bluez','/org/bluez',intro).get_interface('org.bluez.AgentManager1')
+            self.bus.add_message_handler(self.event)
+            await self.bus.call(Message(destination='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='AddMatch',signature='s',body=["type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'"]))
         except Exception:
             self.bus.disconnect(); self.bus=None; raise
+    def event(self,msg):
+        if msg.message_type==MessageType.SIGNAL and msg.interface=='org.freedesktop.DBus.Properties' and msg.member=='PropertiesChanged':
+            iface,changed,_=msg.body
+            if iface=='org.bluez.Device1':
+                changes={k:v.value for k,v in changed.items() if k in ('Connected','Paired','Bonded','ServicesResolved')}
+                if changes: self.log('Device '+str(msg.path).split('/')[-1]+': '+str(changes))
+        return False
+    async def prepare_pairing(self):
+        objects=await self.manager.call_get_managed_objects()
+        matches=[p for p,v in objects.items() if 'org.bluez.Device1' in v and v['org.bluez.Device1'].get('Address',Variant('s','')).value.upper()=='60:3D:61:79:4B:95']
+        if len(matches)!=1: raise RuntimeError('Known TV-Station not found')
+        self.expected_path=matches[0]
+        self.bus.export(AGENT,Agent(self))
+        try:
+            await self.agent_manager.call_register_agent(AGENT,'NoInputNoOutput')
+            self.agent_registered=True
+            # Do not replace the system default agent; this agent handles our own pairing requests.
+            self.pairable_before=(await self.props.call_get('org.bluez.Adapter1','Pairable')).value
+            self.log('Adapter Pairable='+str(self.pairable_before))
+            if not self.pairable_before:
+                raise RuntimeError('Adapter not pairable; global setting left unchanged')
+        except Exception:
+            await self.cleanup_agent()
+            raise
+    async def cleanup_agent(self):
+        if self.bus and self.agent_registered:
+            try: await self.agent_manager.call_unregister_agent(AGENT)
+            except Exception as e: self.log('Agent cleanup: '+str(e))
+        self.agent_registered=False
+        if self.bus: self.bus.unexport(AGENT)
     async def devices(self):
         objects=await self.manager.call_get_managed_objects()
         result=[]
@@ -141,6 +200,7 @@ class Controller:
             except Exception as exc: self.log('Unregister advertisement: '+str(exc))
         self.advertising=False; self.until=0
         if self.bus: self.bus.unexport(ADV)
+        await self.cleanup_agent()
     async def expire(self):
         await asyncio.sleep(120)
         async with self.lock: await self.stop_ad(); self.log('Pairing window closed')
@@ -158,7 +218,7 @@ class Controller:
     async def status(self):
         await self.connect()
         dev=await self.devices()
-        return {'ok':True,'version':'0.2.0','registered':self.registered,'advertising':self.advertising,'seconds':max(0,int(self.until-time.monotonic())) if self.advertising else 0,'target':self.target,'devices':dev,'subscribed':{k:c.notifying for k,c in self.reports.items()},'last_error':self.error,'history':self.history}
+        return {'ok':True,'version':'0.2.1','pairable':(await self.props.call_get('org.bluez.Adapter1','Pairable')).value,'agent_registered':self.agent_registered,'registered':self.registered,'advertising':self.advertising,'seconds':max(0,int(self.until-time.monotonic())) if self.advertising else 0,'target':self.target,'devices':dev,'subscribed':{k:c.notifying for k,c in self.reports.items()},'last_error':self.error,'history':self.history}
     async def action(self,action,data):
         async with self.lock:
             try:
@@ -167,8 +227,11 @@ class Controller:
                     await self.register()
                     if self.timer: self.timer.cancel()
                     await self.stop_ad()
+                    await self.prepare_pairing()
                     self.bus.export(ADV,Advertisement(self))
-                    await asyncio.wait_for(self.adv.call_register_advertisement(ADV,{}),10)
+                    try: await asyncio.wait_for(self.adv.call_register_advertisement(ADV,{}),10)
+                    except Exception:
+                        await self.stop_ad(); raise
                     self.advertising=True; self.until=time.monotonic()+120; self.timer=asyncio.create_task(self.expire()); self.log('120-second advertising window opened')
                 elif action=='stop': await self.stop()
                 elif action=='target':
@@ -198,7 +261,7 @@ class Controller:
                 self.error=str(exc); self.log('Error: '+self.error)
                 return {'ok':False,'error':self.error,'registered':self.registered,'advertising':self.advertising}
 
-PAGE='''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Aurora TV Remote</title><style>body{background:#142c29;color:#fae5be;font:16px system-ui;padding:14px}main{max-width:530px;margin:auto;padding:16px;border:1px solid #b99657;border-radius:20px;background:#203a36}button,select{font:inherit;background:#edcf96;color:#49311b;border:1px solid #b99657;border-radius:12px;padding:12px;margin:3px;min-height:44px}button:disabled{opacity:.4}.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;max-width:260px;margin:auto}.row{display:flex;flex-wrap:wrap;justify-content:center}pre{font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere}small{display:block}#msg{min-height:30px}</style><main><h2>DOM Aurora · TV Remote</h2><small>0.2.0 · экспериментальный BLE HID</small><p id="state">Загрузка…</p><div class="row"><button onclick="act('register')">Проверить HID</button><button onclick="act('pair')">Сопряжение · 120 с</button><button onclick="act('stop')">Остановить HID</button></div><p>На ТВ: настройки Bluetooth → добавить устройство → Aurora TV Remote. Затем выберите именно телевизор ниже.</p><select id="tv"><option value="">Подключённые устройства</option></select><button onclick="act('target',{address:document.querySelector('#tv').value})">Выбрать ТВ</button><div class="pad"><span></span><button data-key="up">▲</button><span></span><button data-key="left">◀</button><button data-key="ok">OK</button><button data-key="right">▶</button><span></span><button data-key="down">▼</button><span></span></div><div class="row"><button data-key="back">Назад</button><button data-key="home">Домой</button><button data-key="menu">Меню</button><button data-key="volume_down">−</button><button data-key="mute">Тихо</button><button data-key="volume_up">+</button><button data-key="previous">⏮</button><button data-key="play_pause">⏯</button><button data-key="next">⏭</button></div><p id="msg"></p><details><summary>Диагностика и журнал</summary><pre id="raw"></pre></details></main><script>
+PAGE='''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Aurora TV Remote</title><style>body{background:#142c29;color:#fae5be;font:16px system-ui;padding:14px}main{max-width:530px;margin:auto;padding:16px;border:1px solid #b99657;border-radius:20px;background:#203a36}button,select{font:inherit;background:#edcf96;color:#49311b;border:1px solid #b99657;border-radius:12px;padding:12px;margin:3px;min-height:44px}button:disabled{opacity:.4}.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;max-width:260px;margin:auto}.row{display:flex;flex-wrap:wrap;justify-content:center}pre{font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere}small{display:block}#msg{min-height:30px}</style><main><h2>DOM Aurora · TV Remote</h2><small>0.2.1 · экспериментальный BLE HID</small><p id="state">Загрузка…</p><div class="row"><button onclick="act('register')">Проверить HID</button><button onclick="act('pair')">Сопряжение · 120 с</button><button onclick="act('stop')">Остановить HID</button></div><p>На ТВ: настройки Bluetooth → добавить устройство → Aurora TV Remote. Затем выберите именно телевизор ниже.</p><select id="tv"><option value="">Подключённые устройства</option></select><button onclick="act('target',{address:document.querySelector('#tv').value})">Выбрать ТВ</button><div class="pad"><span></span><button data-key="up">▲</button><span></span><button data-key="left">◀</button><button data-key="ok">OK</button><button data-key="right">▶</button><span></span><button data-key="down">▼</button><span></span></div><div class="row"><button data-key="back">Назад</button><button data-key="home">Домой</button><button data-key="menu">Меню</button><button data-key="volume_down">−</button><button data-key="mute">Тихо</button><button data-key="volume_up">+</button><button data-key="previous">⏮</button><button data-key="play_pause">⏯</button><button data-key="next">⏭</button></div><p id="msg"></p><details><summary>Диагностика и журнал</summary><pre id="raw"></pre></details></main><script>
 const q=s=>document.querySelector(s);
 let busy=false;
 function show(s){q('#state').textContent=(s.registered?'HID зарегистрирован':'HID выключен')+(s.advertising?' · поиск '+s.seconds+' с':'')+(s.target?' · ТВ выбран':'');q('#raw').textContent=JSON.stringify(s,null,2);let old=q('#tv').value;q('#tv').replaceChildren(new Option('Выберите ТВ',''));for(const d of s.devices||[])if(d.paired&&d.connected)q('#tv').add(new Option(d.name+' · '+d.address,d.address));q('#tv').value=old||s.target||'';for(const b of document.querySelectorAll('[data-key]'))b.disabled=!(s.registered&&s.target&&s.devices?.filter(d=>d.connected).length===1&&s.devices.some(d=>d.connected&&d.paired&&d.address===s.target)&&(b.dataset.key.match(/^(up|down|left|right|ok|back)$/)?s.subscribed?.keyboard:s.subscribed?.consumer));}
@@ -236,7 +299,7 @@ async def main():
     loop=asyncio.get_running_loop();controller=Controller()
     http=ThreadingHTTPServer(('0.0.0.0',8099),HTTP)
     threading.Thread(target=http.serve_forever,daemon=True).start()
-    print('Aurora 0.2.0 started; HID inactive',flush=True)
+    print('Aurora 0.2.1 started; HID inactive',flush=True)
     await asyncio.Event().wait()
 
 if __name__=='__main__': asyncio.run(main())
