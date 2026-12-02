@@ -17,7 +17,7 @@ from .diagnostics import runtime_status
 from .hogp import CHARACTERISTIC, KEYS, ROOT, Profile, option, uuid
 
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 PAIR_SECONDS = 120
 BLUEZ = "org.bluez"
 DEVICE = BLUEZ + ".Device1"
@@ -160,6 +160,7 @@ class Controller:
         self.settings = settings
         self.adapter = f"/org/bluez/{settings.adapter}"
         self.adapter_status = {}
+        self.discovery_owned = False
         self.bus = None
         self.bluez_owner = None
         self.registered = False
@@ -224,6 +225,7 @@ class Controller:
             self.gatt = proxy.get_interface(BLUEZ + ".GattManager1")
             self.adv = proxy.get_interface(BLUEZ + ".LEAdvertisingManager1")
             self.props = proxy.get_interface(PROPERTIES)
+            self.adapter_api = proxy.get_interface(ADAPTER)
             self.agent_manager = await self.interface(bus, "/org/bluez", BLUEZ + ".AgentManager1")
             self.bus = bus
         except BaseException:
@@ -333,6 +335,7 @@ class Controller:
             self.bus.disconnect()
         self.bus = None
         self.bluez_owner = None
+        self.discovery_owned = False
         self.registered = False
         self.advertising = None
         self.advertisement = None
@@ -359,6 +362,7 @@ class Controller:
         advertising = adapter.get(BLUEZ + ".LEAdvertisingManager1", {})
         self.adapter_status = {
             "powered": option(properties, "Powered", "b", False),
+            "discovering": option(properties, "Discovering", "b", False),
             "roles": option(properties, "Roles", "as", []),
             "advertising_supported": option(advertising, "SupportedInstances", "y", 0),
             "advertising_active": option(advertising, "ActiveInstances", "y", 0),
@@ -409,7 +413,40 @@ class Controller:
             raise
         self.advertising = mode
 
+    async def start_discovery(self):
+        # Discovery sessions and filters belong to this unique D-Bus sender.
+        # Never stop another client's discovery or change adapter properties.
+        if self.discovery_owned:
+            return
+        try:
+            await asyncio.wait_for(self.adapter_api.call_set_discovery_filter({
+                "Transport": Variant("s", "auto"),
+                "Pattern": Variant("s", self.settings.address),
+                "DuplicateData": Variant("b", False),
+            }), 5)
+            await asyncio.wait_for(self.adapter_api.call_start_discovery(), 8)
+            self.discovery_owned = True
+            self.log("Aurora target discovery started (auto transport)")
+        except BaseException:
+            # A timed-out request may have succeeded; closing this sender
+            # releases only its own discovery session/filter and advertisement.
+            self.reset_connection()
+            raise
+
+    async def stop_discovery(self):
+        if not self.discovery_owned:
+            return
+        try:
+            await asyncio.wait_for(self.adapter_api.call_stop_discovery(), 5)
+            await asyncio.wait_for(self.adapter_api.call_set_discovery_filter({}), 5)
+        except BaseException:
+            self.reset_connection()
+            raise
+        self.discovery_owned = False
+        self.log("Aurora target discovery stopped")
+
     async def stop_advertisement(self):
+        await self.stop_discovery()
         if self.advertisement is not None:
             if self.advertising:
                 try:
@@ -443,6 +480,8 @@ class Controller:
         await self.advertise("pair")
         self.deadline = asyncio.get_running_loop().time() + PAIR_SECONDS
         self.pairing_mode = "incoming" if incoming else "outgoing"
+        if not incoming:
+            await self.start_discovery()
         self.log(f"Pairing window opened ({self.pairing_mode})")
 
     async def pair_selected(self):
@@ -453,6 +492,8 @@ class Controller:
             raise RuntimeError("BlueZ пока не видит выбранный ТВ. Откройте поиск на ТВ")
         if tv.paired or tv.bonded:
             raise RuntimeError("В BlueZ уже есть запись о сопряжении ТВ. Проверьте состояние bond")
+        # Release our discovery session before pairing; other clients keep theirs.
+        await self.stop_discovery()
         proxy = await self.device_proxy(tv.path)
         agent = Agent(self, tv.path)
         self.bus.export(AGENT, agent)
@@ -582,6 +623,7 @@ class Controller:
                    "services_resolved": bool(tv and tv.services_resolved)},
             "advertising": self.advertising, "seconds": int(self.pair_seconds),
             "pairing_mode": self.pairing_mode, "gatt_refresh_pending": self.refresh_pending,
+            "discovery_owned": self.discovery_owned,
             "pairable": (await self.props.call_get(ADAPTER, "Pairable")).value,
             "protocol": "report" if self.profile.protocol else "boot",
             "subscribed": {name: report.ready for name, report in self.profile.reports.items()},
