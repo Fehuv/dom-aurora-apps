@@ -224,6 +224,28 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.remote.agent_manager.call_unregister_agent.assert_awaited_once_with(hid.AGENT)
         self.remote.bus.unexport.assert_called_once_with(hid.AGENT)
 
+    async def test_outgoing_window_starts_and_releases_own_discovery(self):
+        self.remote.manager.call_get_managed_objects.return_value = {}
+        self.remote.adv = SimpleNamespace(
+            call_register_advertisement=AsyncMock(), call_unregister_advertisement=AsyncMock(),
+        )
+        self.remote.adapter_api = SimpleNamespace(
+            call_set_discovery_filter=AsyncMock(), call_start_discovery=AsyncMock(),
+            call_stop_discovery=AsyncMock(),
+        )
+        await self.remote.start_window()
+        self.assertTrue(self.remote.discovery_owned)
+        self.remote.adapter_api.call_start_discovery.assert_awaited_once()
+        args = self.remote.adapter_api.call_set_discovery_filter.await_args.args[0]
+        self.assertEqual(args["Pattern"].value, TV)
+        self.assertEqual(args["Transport"].value, "auto")
+        await self.remote.stop_advertisement()
+        self.assertFalse(self.remote.discovery_owned)
+        self.remote.adapter_api.call_stop_discovery.assert_awaited_once()
+        self.remote.adapter_api.call_set_discovery_filter.assert_awaited_with({})
+        await self.remote.stop_discovery()
+        self.remote.adapter_api.call_stop_discovery.assert_awaited_once()
+
     async def test_status_does_not_include_address_or_other_devices(self):
         self.remote.props = SimpleNamespace(call_get=AsyncMock(return_value=Variant("b", False)))
         result = await self.remote.status()
