@@ -20,7 +20,7 @@ function render() {
     else if (status.discovery_owned) labels.push("поиск ТВ со стороны HA");
     if (status.advertising === "pair") labels.push("окно " + status.seconds + " с");
     if (status.advertising === "reconnect") labels.push("ожидание переподключения");
-    if (status.advertising === "recover") labels.push("восстановление видимости " + status.seconds + " с");
+    if (status.pairing_mode === "recovery") labels.push("восстановление сопряжения " + status.seconds + " с");
   }
   state.textContent = labels.join(" · ");
   diagnostics.textContent = JSON.stringify(status, null, 2);
