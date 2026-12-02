@@ -12,22 +12,22 @@ REPORT_MAP=bytes.fromhex('05 01 09 06 A1 01 85 01 05 07 19 E0 29 E7 15 00 25 01 
 KEYS={'up':('keyboard',0x52),'down':('keyboard',0x51),'left':('keyboard',0x50),'right':('keyboard',0x4f),'ok':('keyboard',0x28),'back':('keyboard',0x29),'home':('consumer',0x223),'menu':('consumer',0x40),'volume_up':('consumer',0xe9),'volume_down':('consumer',0xea),'mute':('consumer',0xe2),'play_pause':('consumer',0xcd),'next':('consumer',0xb5),'previous':('consumer',0xb6)}
 R=PropertyAccess.READ
 class Service(ServiceInterface):
-    def __init__(self): super().__init__('org.bluez.GattService1')
+    def __init__(self,uuid=0x1812): super().__init__('org.bluez.GattService1'); self.uuid=uuid
     @dbus_property(access=R)
-    def UUID(self)->'s': return UUID(0x1812)
+    def UUID(self)->'s': return UUID(self.uuid)
     @dbus_property(access=R)
     def Primary(self)->'b': return True
     @dbus_property(access=R)
     def Includes(self)->'ao': return []
 
 class Char(ServiceInterface):
-    def __init__(self,uuid,flags,value,report=False):
+    def __init__(self,uuid,flags,value,report=False,service=SVC):
         super().__init__('org.bluez.GattCharacteristic1')
-        self.uuid=uuid; self.flags=flags; self.value=value; self.report=report; self.notifying=False
+        self.uuid=uuid; self.flags=flags; self.value=value; self.report=report; self.notifying=False; self.service=service
     @dbus_property(access=R)
     def UUID(self)->'s': return UUID(self.uuid)
     @dbus_property(access=R)
-    def Service(self)->'o': return SVC
+    def Service(self)->'o': return self.service
     @dbus_property(access=R)
     def Flags(self)->'as': return self.flags
     @dbus_property(access=R)
@@ -37,21 +37,23 @@ class Char(ServiceInterface):
     @method()
     def ReadValue(self,options:'a{sv}')->'ay':
         if 'read' not in self.flags and 'encrypt-read' not in self.flags: raise DBusError('org.bluez.Error.NotPermitted','read denied')
+        controller.log('GATT read '+hex(self.uuid)+' peer='+str(options.get('device',Variant('o','/')).value))
         offset=options.get('offset',Variant('q',0)).value
         if offset>len(self.value): raise DBusError('org.bluez.Error.InvalidOffset','offset')
         return self.value[offset:]
     @method()
     def WriteValue(self,value:'ay',options:'a{sv}'):
+        controller.log('GATT write '+hex(self.uuid)+' peer='+str(options.get('device',Variant('o','/')).value))
         if 'write-without-response' not in self.flags or len(value)!=1: raise DBusError('org.bluez.Error.NotPermitted','write denied')
-        if self.uuid==0x2a4e and value!=b'\x01': raise DBusError('org.bluez.Error.NotSupported','report protocol only')
+        if self.uuid==0x2a4e and bytes(value) not in (b'\x00',b'\x01'): raise DBusError('org.bluez.Error.NotSupported','invalid protocol')
         self.value=bytes(value)
     @method()
     def StartNotify(self):
         if not self.report: raise DBusError('org.bluez.Error.NotSupported','not a report')
-        self.notifying=True; self.emit_properties_changed({'Notifying':True})
+        controller.log('GATT subscribe '+hex(self.uuid)); self.notifying=True; self.emit_properties_changed({'Notifying':True})
     @method()
     def StopNotify(self):
-        self.notifying=False; self.emit_properties_changed({'Notifying':False})
+        controller.log('GATT unsubscribe '+hex(self.uuid)); self.notifying=False; self.emit_properties_changed({'Notifying':False})
     def send(self,value):
         self.value=value
         self.emit_properties_changed({'Value':value})
@@ -67,6 +69,7 @@ class Descriptor(ServiceInterface):
     def Flags(self)->'as': return ['read','encrypt-read']
     @method()
     def ReadValue(self,options:'a{sv}')->'ay':
+        controller.log('GATT report reference read '+str(self.number))
         return bytes([self.number,1])[options.get('offset',Variant('q',0)).value:]
 
 class Advertisement(ServiceInterface):
@@ -117,7 +120,7 @@ class Controller:
             with open('/data/target.json') as f: self.target=json.load(f).get('address')
         except (OSError,ValueError): pass
     def log(self,msg):
-        self.history=(self.history+[{'time':time.strftime('%H:%M:%S'),'event':msg}])[-20:]
+        self.history=(self.history+[{'time':time.strftime('%H:%M:%S'),'event':msg}])[-100:]
         print(msg,flush=True)
     async def connect(self):
         if self.bus: return
@@ -188,7 +191,7 @@ class Controller:
             if not p.startswith(self.adapter+'/') or 'org.bluez.Device1' not in v: continue
             d=v['org.bluez.Device1']; get=lambda k,default=None:d[k].value if k in d else default
             if get('Connected') or get('Paired'):
-                result.append({'name':get('Alias',''),'address':get('Address'),'connected':get('Connected',False),'paired':get('Paired',False)})
+                result.append({'name':get('Alias',''),'address':get('Address'),'connected':get('Connected',False),'paired':get('Paired',False),'bonded':get('Bonded'),'resolved':get('ServicesResolved'),'address_type':get('AddressType'),'uuids':get('UUIDs',[])})
         return result
     def export(self,p,obj):
         self.bus.export(p,obj); self.objects.append((p,obj))
@@ -201,6 +204,12 @@ class Controller:
             p=SVC+'/char'+str(i); c=Char(u,flags,val,kind is not None); self.export(p,c)
             if kind:
                 self.reports[kind]=c; self.export(p+'/desc0',Descriptor(p,1 if kind=='keyboard' else 2))
+        for path,uuid,chars2 in [(ROOT+'/service1',0x180f,[(0x2a19,bytes([100]))]),(ROOT+'/service2',0x180a,[(0x2a29,b'DOM Aurora'),(0x2a24,b'Aurora TV Remote')])]:
+            self.export(path,Service(uuid))
+            for i,(u,val) in enumerate(chars2): self.export(path+'/char'+str(i),Char(u,['read'],val,False,path))
+        self.boot=Char(0x2a22,['read','encrypt-read','notify'],bytes(8),True)
+        self.export(SVC+'/bootin',self.boot)
+        self.export(SVC+'/bootout',Char(0x2a32,['read','encrypt-read','write-without-response','encrypt-write'],bytes(1)))
         try:
             await asyncio.wait_for(self.gatt.call_register_application(ROOT,{}),10)
             self.registered=True; self.log('GATT HID registered')
@@ -230,7 +239,7 @@ class Controller:
     async def status(self):
         await self.connect()
         dev=await self.devices()
-        return {'ok':True,'version':'0.2.2','pairable':(await self.props.call_get('org.bluez.Adapter1','Pairable')).value,'agent_registered':self.agent_registered,'registered':self.registered,'advertising':self.advertising,'seconds':max(0,int(self.until-time.monotonic())) if self.advertising else 0,'target':self.target,'devices':dev,'subscribed':{k:c.notifying for k,c in self.reports.items()},'last_error':self.error,'history':self.history}
+        return {'ok':True,'version':'0.2.3','pairable':(await self.props.call_get('org.bluez.Adapter1','Pairable')).value,'agent_registered':self.agent_registered,'registered':self.registered,'advertising':self.advertising,'seconds':max(0,int(self.until-time.monotonic())) if self.advertising else 0,'target':self.target,'devices':dev,'subscribed':{k:c.notifying for k,c in self.reports.items()},'last_error':self.error,'history':self.history}
     async def action(self,action,data):
         async with self.lock:
             try:
@@ -240,6 +249,7 @@ class Controller:
                     if self.timer: self.timer.cancel()
                     await self.stop_ad()
                     await self.prepare_pairing()
+                    await asyncio.sleep(.5)
                     self.bus.export(ADV,Advertisement(self))
                     try: await asyncio.wait_for(self.adv.call_register_advertisement(ADV,{}),10)
                     except Exception:
@@ -250,16 +260,17 @@ class Controller:
                     await self.connect()
                     addr=str(data.get('address','')).upper()
                     if not re.fullmatch('[0-9A-F]{2}(:[0-9A-F]{2}){5}',addr): raise ValueError('Invalid address')
-                    if not any(d['address']==addr and d['paired'] and d['connected'] for d in await self.devices()): raise ValueError('Choose a connected paired TV')
+                    if addr!='60:3D:61:79:4B:95' or not any(d['address']==addr and d['paired'] for d in await self.devices()): raise ValueError('Choose the known paired TV')
                     self.target=addr
                     with open('/data/target.tmp','w') as f: json.dump({'address':addr},f)
-                    os.replace('/data/target.tmp','/data/target.json'); await self.stop_ad(); self.log('Target selected')
+                    os.replace('/data/target.tmp','/data/target.json'); self.log('Target selected')
                 elif action=='key':
                     key=data.get('key'); kind,val=KEYS[key]
                     if not self.registered or not self.target: raise RuntimeError('Register HID and select paired TV first')
                     connected=[d for d in await self.devices() if d['connected']]
                     if len(connected)!=1 or connected[0]['address']!=self.target or not connected[0]['paired']: raise RuntimeError('Only the selected paired TV may be connected; command blocked')
                     c=self.reports[kind]
+                    if kind=='keyboard' and not c.notifying and self.boot.notifying: c=self.boot
                     if not c.notifying: raise RuntimeError('TV has not subscribed to this HID report')
                     pressed=bytes([0,0,val,0,0,0,0,0]) if kind=='keyboard' else val.to_bytes(2,'little')
                     try:
@@ -273,10 +284,10 @@ class Controller:
                 self.error=str(exc); self.log('Error: '+self.error)
                 return {'ok':False,'error':self.error,'registered':self.registered,'advertising':self.advertising}
 
-PAGE='''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Aurora TV Remote</title><style>body{background:#142c29;color:#fae5be;font:16px system-ui;padding:14px}main{max-width:530px;margin:auto;padding:16px;border:1px solid #b99657;border-radius:20px;background:#203a36}button,select{font:inherit;background:#edcf96;color:#49311b;border:1px solid #b99657;border-radius:12px;padding:12px;margin:3px;min-height:44px}button:disabled{opacity:.4}.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;max-width:260px;margin:auto}.row{display:flex;flex-wrap:wrap;justify-content:center}pre{font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere}small{display:block}#msg{min-height:30px}</style><main><h2>DOM Aurora · TV Remote</h2><small>0.2.2 · экспериментальный BLE HID</small><p id="state">Загрузка…</p><div class="row"><button onclick="act('register')">Проверить HID</button><button onclick="act('pair')">Сопряжение · 120 с</button><button onclick="act('stop')">Остановить HID</button></div><p>На ТВ: настройки Bluetooth → добавить устройство → Aurora TV Remote. Затем выберите именно телевизор ниже.</p><select id="tv"><option value="">Подключённые устройства</option></select><button onclick="act('target',{address:document.querySelector('#tv').value})">Выбрать ТВ</button><div class="pad"><span></span><button data-key="up">▲</button><span></span><button data-key="left">◀</button><button data-key="ok">OK</button><button data-key="right">▶</button><span></span><button data-key="down">▼</button><span></span></div><div class="row"><button data-key="back">Назад</button><button data-key="home">Домой</button><button data-key="menu">Меню</button><button data-key="volume_down">−</button><button data-key="mute">Тихо</button><button data-key="volume_up">+</button><button data-key="previous">⏮</button><button data-key="play_pause">⏯</button><button data-key="next">⏭</button></div><p id="msg"></p><details><summary>Диагностика и журнал</summary><pre id="raw"></pre></details></main><script>
+PAGE='''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Aurora TV Remote</title><style>body{background:#142c29;color:#fae5be;font:16px system-ui;padding:14px}main{max-width:530px;margin:auto;padding:16px;border:1px solid #b99657;border-radius:20px;background:#203a36}button,select{font:inherit;background:#edcf96;color:#49311b;border:1px solid #b99657;border-radius:12px;padding:12px;margin:3px;min-height:44px}button:disabled{opacity:.4}.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;max-width:260px;margin:auto}.row{display:flex;flex-wrap:wrap;justify-content:center}pre{font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere}small{display:block}#msg{min-height:30px}</style><main><h2>DOM Aurora · TV Remote</h2><small>0.2.3 · экспериментальный BLE HID</small><p id="state">Загрузка…</p><div class="row"><button onclick="act('register')">Проверить HID</button><button onclick="act('pair')">Сопряжение · 120 с</button><button onclick="act('stop')">Остановить HID</button></div><p>На ТВ: настройки Bluetooth → добавить устройство → Aurora TV Remote. Затем выберите именно телевизор ниже.</p><select id="tv"><option value="">Подключённые устройства</option></select><button onclick="act('target',{address:document.querySelector('#tv').value})">Выбрать ТВ</button><div class="pad"><span></span><button data-key="up">▲</button><span></span><button data-key="left">◀</button><button data-key="ok">OK</button><button data-key="right">▶</button><span></span><button data-key="down">▼</button><span></span></div><div class="row"><button data-key="back">Назад</button><button data-key="home">Домой</button><button data-key="menu">Меню</button><button data-key="volume_down">−</button><button data-key="mute">Тихо</button><button data-key="volume_up">+</button><button data-key="previous">⏮</button><button data-key="play_pause">⏯</button><button data-key="next">⏭</button></div><p id="msg"></p><details><summary>Диагностика и журнал</summary><pre id="raw"></pre></details></main><script>
 const q=s=>document.querySelector(s);
 let busy=false;
-function show(s){q('#state').textContent=(s.registered?'HID зарегистрирован':'HID выключен')+(s.advertising?' · поиск '+s.seconds+' с':'')+(s.target?' · ТВ выбран':'');q('#raw').textContent=JSON.stringify(s,null,2);let old=q('#tv').value;q('#tv').replaceChildren(new Option('Выберите ТВ',''));for(const d of s.devices||[])if(d.paired&&d.connected)q('#tv').add(new Option(d.name+' · '+d.address,d.address));q('#tv').value=old||s.target||'';for(const b of document.querySelectorAll('[data-key]'))b.disabled=!(s.registered&&s.target&&s.devices?.filter(d=>d.connected).length===1&&s.devices.some(d=>d.connected&&d.paired&&d.address===s.target)&&(b.dataset.key.match(/^(up|down|left|right|ok|back)$/)?s.subscribed?.keyboard:s.subscribed?.consumer));}
+function show(s){q('#state').textContent=(s.registered?'HID зарегистрирован':'HID выключен')+(s.advertising?' · поиск '+s.seconds+' с':'')+(s.target?' · ТВ выбран':'');q('#raw').textContent=JSON.stringify(s,null,2);let old=q('#tv').value;if(document.activeElement!==q('#tv')){q('#tv').replaceChildren(new Option('Выберите ТВ',''));for(const d of s.devices||[])if(d.paired)q('#tv').add(new Option(d.name+' · '+d.address,d.address));q('#tv').value=old||s.target||'';}for(const b of document.querySelectorAll('[data-key]'))b.disabled=!(s.registered&&s.target&&s.devices?.filter(d=>d.connected).length===1&&s.devices.some(d=>d.connected&&d.paired&&d.address===s.target)&&(b.dataset.key.match(/^(up|down|left|right|ok|back)$/)?s.subscribed?.keyboard:s.subscribed?.consumer));}
 async function refresh(){if(busy)return;try{show(await(await fetch('api/status',{cache:'no-store'})).json())}catch(e){q('#msg').textContent=e.message}}
 async function act(a,d={}){if(busy)return;busy=true;try{const s=await(await fetch('api/'+a,{method:'POST',headers:{'Content-Type':'application/json','X-Aurora-Action':'1'},body:JSON.stringify(d)})).json();q('#msg').textContent=s.ok?'Команда обработана; проверьте ТВ':s.error;show(s)}catch(e){q('#msg').textContent=e.message}finally{busy=false;refresh()}}
 for(const b of document.querySelectorAll('[data-key]'))b.onclick=()=>act('key',{key:b.dataset.key});refresh();setInterval(refresh,2500);
@@ -311,7 +322,7 @@ async def main():
     loop=asyncio.get_running_loop();controller=Controller()
     http=ThreadingHTTPServer(('0.0.0.0',8099),HTTP)
     threading.Thread(target=http.serve_forever,daemon=True).start()
-    print('Aurora 0.2.2 started; HID inactive',flush=True)
+    print('Aurora 0.2.3 started; HID inactive',flush=True)
     done=asyncio.Event()
     for sig in (signal.SIGTERM,signal.SIGINT): loop.add_signal_handler(sig,done.set)
     try: await done.wait()
