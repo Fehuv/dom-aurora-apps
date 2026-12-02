@@ -168,6 +168,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.remote.incoming_agent_registered)
 
     async def test_existing_bond_reconnects_with_no_pairable_window(self):
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
         self.remote.adv = SimpleNamespace(call_register_advertisement=AsyncMock())
         await self.remote.reconnect()
         self.assertEqual(self.remote.advertising, "reconnect")
@@ -225,26 +226,53 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.remote.refresh_pending)
         self.assertEqual(self.remote.advertising, "reconnect")
 
-    async def test_visible_bonded_recovery_expires_to_normal_without_new_pairing(self):
+    async def test_visible_bonded_recovery_keeps_agent_until_timeout(self):
         self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
         self.remote.adv = SimpleNamespace(
             call_register_advertisement=AsyncMock(), call_unregister_advertisement=AsyncMock(),
         )
-        self.remote.agent_manager = Mock()
+        self.remote.props = SimpleNamespace(call_get=AsyncMock(return_value=Variant("b", True)))
+        self.remote.agent_manager = SimpleNamespace(
+            call_register_agent=AsyncMock(), call_unregister_agent=AsyncMock(),
+        )
         self.remote.gatt = Mock()
         await self.remote.reconnect(visible=True)
         self.assertEqual(self.remote.advertising, "recover")
         self.assertGreater(self.remote.pair_seconds, 0)
-        self.assertIsNone(self.remote.pairing_mode)
+        self.assertEqual(self.remote.pairing_mode, "recovery")
         self.assertTrue(self.remote.advertisement.Discoverable)
+        self.remote.agent_manager.call_register_agent.assert_awaited_once_with(hid.AGENT, "NoInputNoOutput")
         await self.remote.maintain()
         self.assertEqual(self.remote.advertising, "recover")
+        self.assertTrue(self.remote.incoming_agent_registered)
         self.remote.deadline = asyncio.get_running_loop().time() - 1
         await self.remote.maintain()
         self.assertEqual(self.remote.advertising, "reconnect")
         self.assertFalse(self.remote.advertisement.Discoverable)
-        self.remote.agent_manager.assert_not_called()
+        self.remote.agent_manager.call_unregister_agent.assert_awaited_once_with(hid.AGENT)
+        self.assertFalse(self.remote.incoming_agent_registered)
         self.remote.gatt.assert_not_called()
+
+    async def test_recovery_preserves_connected_tv_after_advertisement_release(self):
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
+        self.remote.adv = SimpleNamespace(
+            call_register_advertisement=AsyncMock(), call_unregister_advertisement=AsyncMock(),
+        )
+        self.remote.props = SimpleNamespace(call_get=AsyncMock(return_value=Variant("b", True)))
+        self.remote.agent_manager = SimpleNamespace(
+            call_register_agent=AsyncMock(), call_unregister_agent=AsyncMock(),
+        )
+        await self.remote.reconnect(visible=True)
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=True)
+        self.remote.advertisement.Release()
+        await self.remote.maintain()
+        self.assertTrue(self.remote.incoming_agent_registered)
+        self.remote.deadline = asyncio.get_running_loop().time() - 1
+        await self.remote.maintain()
+        self.assertIsNone(self.remote.advertising)
+        self.assertFalse(self.remote.incoming_agent_registered)
+        await self.remote.maintain()
+        self.remote.adv.call_register_advertisement.assert_awaited_once()
 
     async def test_window_expires_without_sending_pair_or_changing_adapter_properties(self):
         self.remote.adv = SimpleNamespace(call_unregister_advertisement=AsyncMock())
