@@ -14,12 +14,13 @@ function render() {
   else {
     labels.push(status.registered ? "HID зарегистрирован" : "HID выключен");
     if (!status.target_configured) labels.push("укажите адрес ТВ");
-    else if (status.tv?.connected) labels.push("ТВ подключён");
+    else if (status.tv?.connected) labels.push(status.ready_keys?.length ? "ТВ подключён · HID готов" : "ТВ подключён · ожидание HID");
     else if (status.tv?.bonded) labels.push("bond сохранён");
     else if (status.tv?.known) labels.push("ТВ обнаружен");
     else if (status.discovery_owned) labels.push("поиск ТВ со стороны HA");
     if (status.advertising === "pair") labels.push("окно " + status.seconds + " с");
     if (status.advertising === "reconnect") labels.push("ожидание переподключения");
+    if (status.advertising === "recover") labels.push("восстановление видимости " + status.seconds + " с");
   }
   state.textContent = labels.join(" · ");
   diagnostics.textContent = JSON.stringify(status, null, 2);
@@ -83,6 +84,7 @@ for (const button of actionButtons) {
   button.onclick = () => act(button.dataset.action, {
     incoming: button.dataset.incoming === "true",
     refresh: button.dataset.refresh === "true",
+    visible: button.dataset.visible === "true",
   });
 }
 refresh();
