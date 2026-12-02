@@ -17,6 +17,7 @@ function render() {
     else if (status.tv?.connected) labels.push("ТВ подключён");
     else if (status.tv?.bonded) labels.push("bond сохранён");
     else if (status.tv?.known) labels.push("ТВ обнаружен");
+    else if (status.discovery_owned) labels.push("поиск ТВ со стороны HA");
     if (status.advertising === "pair") labels.push("окно " + status.seconds + " с");
     if (status.advertising === "reconnect") labels.push("ожидание переподключения");
   }
@@ -28,11 +29,12 @@ function render() {
   for (const button of actionButtons) {
     const action = button.dataset.action;
     const needsTarget = action === "pair" || action === "pair_selected" || action === "reconnect";
+    const cannotReconnect = action === "reconnect" && !status.tv?.bonded;
     const cannotPair = action === "pair_selected" &&
       (status.pairing_mode !== "outgoing" || !status.tv?.known || status.tv?.paired);
     const cannotRefresh = button.dataset.refresh === "true" &&
       (status.tv?.connected || !status.tv?.bonded);
-    button.disabled = busy || (needsTarget && !status.target_configured) || cannotPair || cannotRefresh;
+    button.disabled = busy || (needsTarget && !status.target_configured) || cannotPair || cannotRefresh || cannotReconnect;
   }
 }
 
