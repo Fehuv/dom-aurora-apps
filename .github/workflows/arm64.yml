@@ -31,3 +31,4 @@ jobs:
           /tmp/aurora-venv/bin/pip install dbus-next==0.2.3
           /tmp/aurora-venv/bin/python -m unittest discover -s tests -v
           node --check aurora_bt_remote/panel.js
+          node --test tests/test_recovery_panel.mjs
