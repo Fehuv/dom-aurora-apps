@@ -18,7 +18,8 @@ ASSETS = {
     "/": ("text/html; charset=utf-8", Path(__file__).with_name("panel.html")),
     "/panel.js": ("text/javascript; charset=utf-8", Path(__file__).with_name("panel.js")),
 }
-INGRESS_ACTIONS = {"register", "connect", "pair", "pair_selected", "reconnect", "confirm", "cancel", "stop", "key"}
+INGRESS_ACTIONS = {"register", "connect", "pair", "pair_selected", "reconnect", "recover_bond", "cancel_recovery",
+                   "confirm", "cancel", "stop", "key"}
 CONTENT_SECURITY_POLICY = (
     "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; "
     "connect-src 'self'; base-uri 'none'; frame-ancestors 'self'; form-action 'none'"
@@ -65,7 +66,11 @@ class HTTP(BaseHTTPRequestHandler):
         async with self.controller.lock:
             if remote:
                 return await self.controller.remote_status()
-            return await self.controller.status()
+            try:
+                return await self.controller.status()
+            except Exception as exc:
+                return {"ok": False, "error": public_error(exc), "runtime": self.controller.runtime,
+                        **self.controller.reconnect_status()}
 
     async def read_confirmation(self):
         return {"ok": True, "confirmation": self.controller.confirmation_status()}
@@ -114,7 +119,7 @@ class HTTP(BaseHTTPRequestHandler):
                         "ok": False, "error": public_error(exc), "runtime": self.controller.runtime,
                     })
             else:
-                self.reply(HTTPStatus.OK, result)
+                self.reply(HTTPStatus.OK if remote or result["ok"] else HTTPStatus.SERVICE_UNAVAILABLE, result)
         else:
             self.reject(HTTPStatus.NOT_FOUND, "Страница не найдена")
 
@@ -145,6 +150,9 @@ class HTTP(BaseHTTPRequestHandler):
             return
         if action == "key" and set(data) != {"key"}:
             self.reject(HTTPStatus.BAD_REQUEST, "Для команды HID нужно только поле key")
+            return
+        if action in {"recover_bond", "cancel_recovery"} and data:
+            self.reject(HTTPStatus.BAD_REQUEST, "Восстановление использует только выбранный в приложении ТВ")
             return
         try:
             result = self.run_on_loop(self.run_action(action, data, remote), timeout=5 if remote else 55)

@@ -79,6 +79,35 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request("POST", "/remote/key", request, headers))[0], 200)
         self.remote.action.assert_awaited_once_with("key", {"key": "power"})
 
+    async def test_bond_recovery_is_ingress_only_and_targets_are_not_caller_supplied(self):
+        headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json", "X-Aurora-Action": "1"}
+        for action in ("recover_bond", "cancel_recovery"):
+            self.assertEqual((await self.request("POST", f"/api/{action}", "{}", headers))[0], 403)
+        self.remote.action.assert_not_called()
+        with patch.object(web, "SUPERVISOR_INGRESS", "127.0.0.1"):
+            for action in ("recover_bond", "cancel_recovery"):
+                self.assertEqual((await self.request("POST", f"/api/{action}", "{}",
+                                                     {"Content-Type": "application/json"}))[0], 403)
+                self.assertEqual((await self.request("POST", f"/api/{action}", '{"peer":"other"}', headers))[0], 400)
+            self.remote.action.assert_not_called()
+            for action in ("recover_bond", "cancel_recovery"):
+                self.assertEqual((await self.request("POST", f"/api/{action}", "{}", headers))[0], 200)
+                self.remote.action.assert_awaited_with(action, {})
+
+    async def test_admin_can_see_the_last_recovery_result_during_a_bluez_outage(self):
+        self.remote.status.side_effect = RuntimeError("BlueZ unavailable")
+        self.remote.runtime = {}
+
+        def reconnect_status():
+            asyncio.get_running_loop()
+            return {"bond_recovery": {"state": "failed", "reason": "bluez_lost"}}
+
+        self.remote.reconnect_status = reconnect_status
+        with patch.object(web, "SUPERVISOR_INGRESS", "127.0.0.1"):
+            status, body = await self.request("GET", "/api/status")
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body)["bond_recovery"]["reason"], "bluez_lost")
+
     async def test_ingress_serves_panel_and_requires_action_header(self):
         with patch.object(web, "SUPERVISOR_INGRESS", "127.0.0.1"):
             status, panel = await self.request("GET", "/")

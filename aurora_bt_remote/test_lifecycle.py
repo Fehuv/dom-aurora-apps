@@ -687,6 +687,193 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(TV, json.dumps(result))
         self.assertNotIn(TV_PATH, json.dumps(result))
 
+    async def test_bond_recovery_rotates_one_instance_and_times_out_without_pairing(self):
+        self.setup_incoming()
+        self.remote.device_proxy = AsyncMock()
+        self.remote.props.call_set = AsyncMock()
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
+        await self.remote.action("recover_bond", {})
+        result = await self.remote.status()
+        self.assertEqual(result["bond_recovery"]["state"], "waiting")
+        self.assertEqual(result["bond_recovery"]["attempts"], 1)
+        self.assertEqual(result["passive_reconnect"]["mode"], "off")
+        advertisement = self.remote.advertisement
+        self.assertFalse(advertisement.Discoverable)
+        self.assertGreater(advertisement.Timeout, 0)
+        self.assertLessEqual(advertisement.Timeout, hid.BOND_RECOVERY_SECONDS)
+        await self.remote.maintain()
+        self.remote.recovery.deadline = 0
+        await self.remote.maintain()
+        self.assertIsNone(self.remote.advertisement)
+        self.assertEqual((await self.remote.status())["bond_recovery"]["reason"], "no_link")
+        self.assertEqual((await self.remote.status())["bond_recovery"]["state"], "timed_out")
+        self.remote.adv.call_register_advertisement.assert_awaited_once()
+        self.remote.adv.call_unregister_advertisement.assert_awaited_once_with(advertisement.path)
+        self.remote.device_proxy.assert_not_called()
+        self.remote.agent_manager.call_register_agent.assert_not_awaited()
+        self.remote.props.call_set.assert_not_called()
+
+    async def test_bond_recovery_requires_encrypted_le_and_both_report_channels(self):
+        self.setup_incoming()
+        await self.remote.action("recover_bond", {})
+        await self.remote.maintain()
+        self.assertEqual((await self.remote.status())["bond_recovery"]["reason"], "link_unverified")
+        self.remote.adv.call_register_advertisement.assert_not_awaited()
+        self.addCleanup(self.remote.profile.reports["keyboard"].acquire(TV_PATH).close)
+        await self.remote.maintain()
+        status = await self.remote.status()
+        self.assertEqual(status["phase"], "partial_hid")
+        self.assertEqual(status["bond_recovery"]["state"], "waiting")
+        self.assertEqual(status["ready_keys"], ["up", "down", "left", "right"])
+        self.addCleanup(self.remote.profile.reports["consumer"].acquire(TV_PATH).close)
+        await self.remote.maintain()
+        status = await self.remote.status()
+        self.assertEqual((status["phase"], status["bond_recovery"]["state"]), ("ready", "ready"))
+        self.assertEqual(len(status["ready_keys"]), 14)
+
+    async def test_bond_recovery_does_not_accept_another_or_unbonded_peer(self):
+        self.setup_incoming()
+        objects = self.remote.manager.call_get_managed_objects.return_value
+        objects[TV_PATH] = device(connected=False, bonded=False)
+        objects[OTHER_PATH] = device("02:00:00:00:00:02", connected=False)
+        with self.assertRaisesRegex(RuntimeError, "сохранённая пара"):
+            await self.remote.action("recover_bond", {})
+        self.remote.adv.call_register_advertisement.assert_not_awaited()
+        objects[TV_PATH] = device(connected=False)
+        await self.remote.action("recover_bond", {})
+        del objects[TV_PATH]
+        await self.remote.maintain()
+        self.assertEqual((await self.remote.status())["bond_recovery"]["reason"], "peer_changed")
+        self.remote.adv.call_register_advertisement.assert_awaited_once()
+        self.remote.agent_manager.call_register_agent.assert_not_awaited()
+
+    async def test_one_recovery_at_a_time_cancel_preserves_continuous_advertising(self):
+        self.setup_incoming()
+        self.remote.auto_reconnect = True
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
+        await self.remote.maintain()
+        results = await asyncio.gather(self.remote.action("recover_bond", {}),
+                                       self.remote.action("recover_bond", {}), return_exceptions=True)
+        self.assertEqual(results[0], {"ok": True})
+        self.assertIsInstance(results[1], RuntimeError)
+        advertisement = self.remote.advertisement
+        self.assertEqual(advertisement.Timeout, 0)
+        await self.remote.action("cancel_recovery", {})
+        await self.remote.maintain()
+        result = await self.remote.status()
+        self.assertEqual(result["bond_recovery"]["state"], "cancelled")
+        self.assertEqual(result["bond_recovery"]["attempts"], 1)
+        self.assertEqual(result["passive_reconnect"]["mode"], "continuous")
+        self.assertIs(self.remote.advertisement, advertisement)
+        self.assertEqual(self.remote.adv.call_register_advertisement.await_count, 2)
+        await self.remote.action("stop", {})
+        self.assertFalse(self.remote.reconnect_enabled)
+        self.assertIsNone(self.remote.advertisement)
+
+    async def test_recovery_cancel_and_bluez_loss_do_not_rearm_bounded_attempt(self):
+        self.setup_incoming()
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
+        await self.remote.action("recover_bond", {})
+        await self.remote.action("cancel_recovery", {})
+        self.assertIsNone(self.remote.advertisement)
+        self.assertEqual(self.remote.recovery.state, "cancelled")
+        await self.remote.action("recover_bond", {})
+        self.remote.reset_connection("bluez_lost")
+        self.assertEqual(self.remote.recovery.state, "failed")
+        self.assertEqual(self.remote.recovery.reason, "bluez_lost")
+        self.assertFalse(self.remote.reconnect_enabled)
+        self.assertIsNone(self.remote.advertisement)
+
+    async def test_recovery_rechecks_the_peer_after_its_old_advertisement_is_removed(self):
+        self.setup_incoming()
+        objects = self.remote.manager.call_get_managed_objects.return_value
+        objects[TV_PATH] = device(connected=False)
+        await self.remote.reconnect()
+        self.remote.adv.call_unregister_advertisement.side_effect = lambda _: objects.update({TV_PATH: device()})
+        await self.remote.action("recover_bond", {})
+        self.remote.adv.call_register_advertisement.assert_awaited_once()
+        self.assertIsNone(self.remote.advertisement)
+        self.assertEqual((await self.remote.status())["bond_recovery"]["reason"], "link_unverified")
+
+    async def test_recovery_distinguishes_a_classic_link_from_the_le_bond(self):
+        self.setup_incoming()
+        target = device()
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = target
+        le = target[hid.LE_BEARER] = {key: Variant("b", False) for key in ("Connected", "Paired", "Bonded")}
+        with self.assertRaisesRegex(RuntimeError, "сохранённая пара"):
+            await self.remote.action("recover_bond", {})
+        le.update({"Paired": Variant("b", True), "Bonded": Variant("b", True)})
+        await self.remote.action("recover_bond", {})
+        await self.remote.maintain()
+        result = await self.remote.status()
+        self.assertTrue(result["tv"]["connected"])
+        self.assertFalse(result["tv"]["le_connected"])
+        self.assertEqual(result["bond_recovery"]["reason"], "waiting_for_host")
+        self.assertEqual(result["ready_keys"], [])
+        self.remote.adv.call_register_advertisement.assert_not_awaited()
+
+    async def test_le_disconnect_signal_invalidates_fds_with_classic_still_connected(self):
+        self.setup_incoming()
+        await self.remote.find_tv()
+        self.addCleanup(self.remote.profile.reports["keyboard"].acquire(TV_PATH).close)
+        self.addCleanup(self.remote.profile.reports["consumer"].acquire(TV_PATH).close)
+        revision = self.remote.peer_revision
+        self.remote.event(Message(
+            message_type=MessageType.SIGNAL, sender=self.remote.bluez_owner,
+            path=TV_PATH, interface=hid.PROPERTIES, member="PropertiesChanged", signature="sa{sv}as",
+            body=[hid.LE_BEARER, {"Connected": Variant("b", False)}, []],
+        ))
+        self.assertGreater(self.remote.peer_revision, revision)
+        self.assertTrue(self.remote.tv_connected)
+        self.assertFalse(self.remote.profile.encrypted_le)
+        self.assertFalse(self.remote.profile.reports["keyboard"].ready)
+        self.assertEqual((await self.remote.status())["ready_keys"], [])
+
+    async def test_recovery_setup_timeout_is_bounded_and_does_not_open_pairing(self):
+        self.setup_incoming()
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
+        pending = asyncio.Event()
+
+        async def hang(*args):
+            await pending.wait()
+
+        self.remote.adv.call_register_advertisement.side_effect = hang
+        with patch.object(hid, "BOND_RECOVERY_SETUP_SECONDS", 0.02), self.assertRaises(TimeoutError):
+            await self.remote.action("recover_bond", {})
+        self.assertEqual(self.remote.recovery.state, "failed")
+        self.assertFalse(self.remote.reconnect_enabled)
+        self.assertIsNone(self.remote.advertisement)
+        self.assertIsNone(self.remote.agent)
+        self.remote.adv.call_register_advertisement.assert_awaited_once()
+
+    async def test_disconnect_during_observation_without_an_ad_keeps_continuous_reconnect(self):
+        self.setup_incoming()
+        self.remote.auto_reconnect = True
+        await self.remote.action("recover_bond", {})
+        self.remote.adv.call_register_advertisement.assert_not_awaited()
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
+        await self.remote.maintain()
+        self.assertEqual(self.remote.recovery.reason, "link_lost")
+        self.assertEqual(self.remote.advertising, "reconnect")
+        self.assertTrue(self.remote.auto_reconnect)
+        self.remote.adv.call_register_advertisement.assert_awaited_once()
+
+    async def test_recovery_does_not_accept_a_snapshot_returned_after_deadline(self):
+        self.setup_incoming()
+        await self.remote.action("recover_bond", {})
+        for name in ("keyboard", "consumer"):
+            self.addCleanup(self.remote.profile.reports[name].acquire(TV_PATH).close)
+        manager = self.remote.manager.call_get_managed_objects
+
+        async def late_snapshot():
+            self.remote.recovery.deadline = 0
+            return manager.return_value
+
+        manager.side_effect = late_snapshot
+        await self.remote.maintain()
+        self.assertEqual(self.remote.recovery.state, "timed_out")
+        self.assertEqual(len(self.remote.ready_keys(await self.remote.find_tv())), 14)
+
 
 class SettingsTests(unittest.TestCase):
     def test_power_requires_explicit_boolean_opt_in(self):

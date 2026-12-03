@@ -17,12 +17,17 @@
   <h1>Aurora TV Remote</h1>
   <p id="state" role="status">Проверка Bluetooth…</p>
   <section aria-label="Подключение пульта">
+    <p id="bond-status" hidden></p>
+    <p id="passive-reconnect" hidden></p>
     <p id="step"></p>
     <p id="pairing-result" role="status" hidden></p>
+    <p id="bond-recovery-status" role="status" hidden></p>
+    <p id="bond-recovery-timing" hidden></p>
     <div class="row">
-      <button data-action="connect" disabled>Подключить пульт</button>
-      <button data-action="reconnect" data-visible="true" hidden disabled>Восстановить пару</button>
-      <button data-action="cancel" hidden disabled>Закрыть окно</button>
+      <button data-action="connect" hidden disabled>Начать сопряжение</button>
+      <button data-action="recover_bond" hidden disabled>Восстановить подключение</button>
+      <button data-action="cancel_recovery" hidden disabled>Отменить наблюдение</button>
+      <button data-action="cancel" hidden disabled>Закрыть окно сопряжения</button>
     </div>
     <section id="confirmation" aria-labelledby="confirmation-title" hidden>
       <h2 id="confirmation-title">Сравните числа</h2>
@@ -51,8 +56,9 @@
   <details>
     <summary>Диагностика Bluetooth</summary>
     <div class="row">
+      <button data-action="reconnect" data-visible="true" hidden disabled>Повторное сопряжение</button>
       <button data-action="reconnect" data-refresh="true" disabled>Обновить GATT после отключения ТВ</button>
-      <button data-action="stop">Остановить HID</button>
+      <button data-action="stop">Остановить HID и переподключение</button>
     </div>
     <pre id="diagnostics"></pre>
   </details>

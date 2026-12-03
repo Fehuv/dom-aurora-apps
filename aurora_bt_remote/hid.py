@@ -19,11 +19,14 @@ from .diagnostics import runtime_status
 from .hogp import CHARACTERISTIC, KEYS, ROOT, Profile, option, uuid
 
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 PAIR_SECONDS = 120
 CONFIRM_SECONDS = 30
+BOND_RECOVERY_SECONDS = 45
+BOND_RECOVERY_SETUP_SECONDS = 12
 BLUEZ = "org.bluez"
 DEVICE = BLUEZ + ".Device1"
+LE_BEARER = BLUEZ + ".Bearer.LE1"
 ADAPTER = BLUEZ + ".Adapter1"
 PROPERTIES = "org.freedesktop.DBus.Properties"
 OBJECTS = "org.freedesktop.DBus.ObjectManager"
@@ -75,6 +78,25 @@ class Television:
     paired: bool
     bonded: bool
     services_resolved: bool
+    le_connected: bool | None = None
+    le_paired: bool | None = None
+    le_bonded: bool | None = None
+
+    @property
+    def saved_le_pair(self):
+        return self.paired and self.bonded and self.le_paired is not False and self.le_bonded is not False
+
+
+@dataclass
+class BondRecovery:
+    peer: str
+    started: float
+    deadline: float
+    state: str = "waiting"
+    reason: str = "waiting_for_host"
+    link_seen: bool = False
+    advertisement: "Advertisement | None" = None
+    ended: float | None = None
 
 
 class Advertisement(ServiceInterface):
@@ -241,6 +263,8 @@ class Controller:
         self.object_counter = 0
         self.peer_revision = 0
         self.reconnect_deadline = 0
+        self.recovery = None
+        self.recovery_attempts = 0
         self.was_ready = False
         self.resume_on_loss = False
         self.target_path = None
@@ -268,6 +292,10 @@ class Controller:
     @property
     def reconnect_enabled(self):
         return self.auto_reconnect or self.reconnect_deadline > asyncio.get_running_loop().time()
+
+    @property
+    def recovery_active(self):
+        return self.recovery is not None and self.recovery.state == "waiting"
 
     def object_path(self, base):
         self.object_counter += 1
@@ -381,11 +409,17 @@ class Controller:
         if message.interface == OBJECTS and message.member == "InterfacesAdded":
             path, interfaces = message.body
             self.observe(path, interfaces.get(DEVICE, {}))
+            if path == self.target_path and LE_BEARER in interfaces:
+                self.peer_revision += 1
         elif message.interface == OBJECTS and message.member == "InterfacesRemoved":
             path, interfaces = message.body
             if path == self.target_path and DEVICE in interfaces:
                 self.select_peer(None, "peer_removed")
                 self.log("Selected TV removed by BlueZ")
+            elif path == self.target_path and LE_BEARER in interfaces:
+                self.peer_revision += 1
+                self.profile.reset()
+                self.finish_bond_recovery("failed", "bond_lost")
         elif message.interface == PROPERTIES and message.member == "PropertiesChanged":
             interface, changes, invalidated = message.body
             if interface == DEVICE:
@@ -393,6 +427,18 @@ class Controller:
                     self.select_peer(None)
                 else:
                     self.observe(message.path, changes)
+            elif interface == LE_BEARER and message.path == self.target_path:
+                properties = {"Connected", "Paired", "Bonded"}
+                if properties.intersection(changes.keys() | set(invalidated)):
+                    self.peer_revision += 1
+                if any(changes.get(key) == Variant("b", False) for key in properties):
+                    self.profile.reset()
+                    if changes.get("Connected") == Variant("b", False):
+                        self.refresh_pending = self.registered
+                    if any(changes.get(key) == Variant("b", False) for key in ("Paired", "Bonded")):
+                        self.finish_bond_recovery("failed", "bond_lost")
+                elif self.recovery_active and changes.get("Connected") == Variant("b", True):
+                    self.recovery.link_seen = True
             elif interface == ADAPTER and message.path == self.adapter:
                 if changes.get("Powered") == Variant("b", False):
                     self.reset_connection("adapter_powered_off")
@@ -416,6 +462,7 @@ class Controller:
             self.track_connection(changes["Connected"].value)
         if any(changes.get(key) == Variant("b", False) for key in ("Paired", "Bonded")):
             self.profile.reset()
+            self.finish_bond_recovery("failed", "bond_lost")
         for key in ("Connected", "Paired", "Bonded", "ServicesResolved"):
             if key in changes:
                 self.log(f"Selected TV {key}={changes[key].value}")
@@ -501,6 +548,7 @@ class Controller:
             self.log("Agent1.RequestConfirmation reply could not be sent")
 
     def reset_connection(self, reason="bluez_lost"):
+        self.finish_bond_recovery("cancelled" if reason == "stopped" else "failed", reason)
         self.finish_confirmation(reason)
         if self.pair_task is not None:
             self.pair_task.cancel()
@@ -536,6 +584,8 @@ class Controller:
         if path == self.target_path:
             return
         self.peer_revision += 1
+        if self.recovery_active and path != self.recovery.peer:
+            self.finish_bond_recovery("failed", "peer_changed")
         if self.agent is not None and self.target_path is not None:
             self.agent.invalidated = True
             self.finish_confirmation(reason)
@@ -580,8 +630,11 @@ class Controller:
             return None
         path, fields = matches[0]
         self.select_peer(path)
-        tv = Television(path, *(option(fields, key, "b", False) for key in
-                                ("Connected", "Paired", "Bonded", "ServicesResolved")))
+        le_bearer = objects[path].get(LE_BEARER, {})
+        tv = Television(
+            path, *(option(fields, key, "b", False) for key in ("Connected", "Paired", "Bonded", "ServicesResolved")),
+            *(le_bearer[key].value if key in le_bearer else None for key in ("Connected", "Paired", "Bonded")),
+        )
         self.track_connection(tv.connected)
         return tv
 
@@ -733,6 +786,8 @@ class Controller:
     def require_idle_window(self):
         if self.pairing_mode is not None:
             raise RuntimeError("Сначала завершите текущее окно сопряжения")
+        if self.recovery_active:
+            raise RuntimeError("Уже идёт проверка восстановления сохранённой пары")
 
     async def arm_incoming(self, tv, mode):
         # A user-initiated window for one peer. Register before advertising.
@@ -821,12 +876,14 @@ class Controller:
             if self.pair_task is asyncio.current_task():
                 self.pair_task = self.pair_proxy = None
 
-    async def refresh_profile(self):
+    async def refresh_profile(self, peer):
         # A bonded client can retain CCC values after the notification FD
         # closes. Remove only this application while the selected TV is offline.
         await self.stop_advertisement()
         tv = await self.find_tv()
-        if tv and tv.connected:
+        if not tv or tv.path != peer or not tv.saved_le_pair:
+            raise RuntimeError("Перед обновлением GATT нужна сохранённая пара выбранного ТВ")
+        if tv.connected:
             raise RuntimeError("ТВ подключился до обновления GATT")
         try:
             await asyncio.wait_for(self.gatt.call_unregister_application(ROOT), 5)
@@ -848,12 +905,14 @@ class Controller:
         tv = await self.find_tv()
         if not tv or not tv.paired or not tv.bonded:
             raise RuntimeError("Для переподключения нужен сохранённый bond выбранного ТВ")
+        if not visible and not tv.saved_le_pair:
+            raise RuntimeError("Нет сохранённой LE-пары выбранного ТВ")
         if refresh and tv.connected:
             raise RuntimeError("Перед обновлением GATT отключите Aurora на ТВ, сохранив bond")
         if visible and self.profile.encrypted_le:
             raise RuntimeError("Пульт уже подключён. Для восстановления сначала отключите его на ТВ")
         if self.registered and refresh:
-            await self.refresh_profile()
+            await self.refresh_profile(tv.path)
         await self.register()
         if visible:
             await self.arm_incoming(tv, "recovery")
@@ -863,6 +922,116 @@ class Controller:
             if not self.profile.encrypted_le and (not tv.connected or self.advertisement is None):
                 await self.advertise("reconnect", 0 if self.auto_reconnect else self.reconnect_deadline)
                 self.log("Connectable, non-discoverable advertising enabled")
+
+    def finish_bond_recovery(self, state, reason):
+        if self.recovery_active:
+            self.recovery.state = state
+            self.recovery.reason = reason
+            self.recovery.ended = asyncio.get_running_loop().time()
+            self.log(f"Bond recovery: {state} ({reason})")
+
+    def full_report_ready(self, keys):
+        return bool(keys and self.profile.encrypted_le and self.profile.protocol
+                    and self.profile.notifications_complete())
+
+    def observe_bond_recovery(self, tv):
+        self.expire_bond_recovery()
+        attempt = self.recovery
+        if not self.recovery_active:
+            return
+        if tv is None or tv.path != attempt.peer:
+            self.finish_bond_recovery("failed", "peer_changed")
+        elif not tv.saved_le_pair:
+            self.finish_bond_recovery("failed", "bond_lost")
+        elif tv.le_connected is not False and self.full_report_ready(self.ready_keys(tv)):
+            self.finish_bond_recovery("ready", "hid_ready")
+        elif tv.connected and tv.le_connected is not False:
+            attempt.link_seen = True
+            if not self.profile.encrypted_le:
+                attempt.reason = "link_unverified"
+            elif self.profile.suspended:
+                attempt.reason = "suspended"
+            elif self.ready_keys(tv):
+                attempt.reason = "partial_hid"
+            else:
+                attempt.reason = "waiting_for_reports"
+        elif attempt.advertisement is not None and attempt.advertisement.released:
+            self.finish_bond_recovery("failed", "advertisement_released")
+        else:
+            attempt.reason = "waiting_for_host"
+
+    async def start_bond_recovery(self):
+        self.require_target()
+        self.require_idle_window()
+        try:
+            async with asyncio.timeout(BOND_RECOVERY_SETUP_SECONDS):
+                await self.connect()
+                tv = await self.find_tv()
+                if not tv or not tv.saved_le_pair:
+                    raise RuntimeError("Для восстановления нужна сохранённая пара выбранного ТВ")
+                if tv.le_connected is not False and self.full_report_ready(self.ready_keys(tv)):
+                    return
+                started = asyncio.get_running_loop().time()
+                attempt = self.recovery = BondRecovery(tv.path, started, started + BOND_RECOVERY_SECONDS)
+                self.recovery_attempts += 1
+                self.log("Bond recovery started (passive)")
+                await self.register()
+                tv = await self.find_tv()
+                self.observe_bond_recovery(tv)
+                if self.recovery_active and not tv.connected:
+                    # Restart only our existing advertisement. The host still
+                    # initiates LE. Re-read after the unregister race window.
+                    await self.stop_advertisement()
+                    tv = await self.find_tv()
+                    self.observe_bond_recovery(tv)
+                    if self.recovery_active and not tv.connected:
+                        deadline = 0 if self.auto_reconnect else max(self.reconnect_deadline, attempt.deadline)
+                        await self.advertise("reconnect", deadline)
+                        attempt.advertisement = self.advertisement
+                        self.observe_bond_recovery(await self.find_tv())
+                        if not self.recovery_active and not self.reconnect_enabled:
+                            await self.stop_advertisement()
+                if self.recovery_active and attempt.advertisement is None:
+                    attempt.advertisement = self.advertisement
+        except BaseException:
+            self.finish_bond_recovery("failed", "setup_failed")
+            raise
+
+    async def cancel_bond_recovery(self):
+        if not self.recovery_active:
+            return
+        self.finish_bond_recovery("cancelled", "operator_cancelled")
+        if not self.reconnect_enabled and self.advertisement is self.recovery.advertisement:
+            await self.stop_advertisement()
+
+    def expire_bond_recovery(self):
+        attempt = self.recovery
+        if not self.recovery_active or attempt.deadline > asyncio.get_running_loop().time():
+            return
+        if attempt.reason == "waiting_for_host":
+            reason = "link_lost" if attempt.link_seen else "no_link"
+        elif attempt.reason == "link_unverified":
+            reason = "no_encrypted_le"
+        elif attempt.reason == "suspended":
+            reason = "suspended"
+        else:
+            reason = "no_notifications"
+        self.finish_bond_recovery("timed_out", reason)
+
+    def reconnect_status(self):
+        now = asyncio.get_running_loop().time()
+        seconds = math.ceil(max(0, self.reconnect_deadline - now))
+        passive = {"mode": "continuous" if self.auto_reconnect else "bounded" if seconds else "off",
+                   "remaining_seconds": None if self.auto_reconnect else seconds}
+        attempt = self.recovery
+        if attempt is None:
+            recovery = {"state": "idle", "reason": None, "elapsed_seconds": 0, "remaining_seconds": 0}
+        else:
+            recovery = {"state": attempt.state, "reason": attempt.reason,
+                        "elapsed_seconds": int((attempt.ended or now) - attempt.started),
+                        "remaining_seconds": math.ceil(max(0, attempt.deadline - now)) if self.recovery_active else 0}
+        recovery["attempts"] = self.recovery_attempts
+        return {"bond_recovery": recovery, "passive_reconnect": passive}
 
     def window_end_reason(self):
         if not self.pairing_mode:
@@ -881,15 +1050,25 @@ class Controller:
         if reason := self.window_end_reason():
             await self.close_window(reason)
             return
-        if not (self.registered or self.advertisement or self.pairing_mode or self.reconnect_enabled):
+        self.expire_bond_recovery()
+        if not (self.registered or self.advertisement or self.pairing_mode or self.reconnect_enabled or self.recovery_active):
             return
         await self.connect()
         tv = await self.find_tv()
-        bonded = bool(tv and tv.paired and tv.bonded)
+        bonded = bool(tv and tv.saved_le_pair)
         connected = bool(tv and tv.connected)
         keys = self.ready_keys(tv)
         if keys:
             self.was_ready = self.resume_on_loss = True
+        if self.recovery_active:
+            self.observe_bond_recovery(tv)
+            if self.recovery_active and not connected and self.advertisement is None:
+                reason = "link_lost" if self.recovery.link_seen else "advertisement_released"
+                self.finish_bond_recovery("failed", reason)
+            if self.recovery_active:
+                # Do not replace an advertisement automatically during the
+                # observation window. Continuous policy resumes on exit.
+                return
         if self.pairing_mode:
             if reason := self.window_end_reason():
                 await self.close_window(reason)
@@ -922,7 +1101,7 @@ class Controller:
         if not self.registered:
             raise RuntimeError("HID не зарегистрирован")
         tv = await self.find_tv()
-        if not tv or not (tv.connected and tv.paired and tv.bonded):
+        if not tv or not (tv.connected and tv.saved_le_pair) or tv.le_connected is False:
             raise RuntimeError("Нужно подключение к выбранному ТВ с сохранённым bond")
         if self.profile.suspended:
             raise RuntimeError("Выбранный ТВ приостановил HID")
@@ -948,7 +1127,7 @@ class Controller:
         return {"ok": True, "ready_keys": self.ready_keys(tv)}
 
     def ready_keys(self, tv):
-        ready = self.registered and tv and tv.connected and tv.paired and tv.bonded
+        ready = self.registered and tv and tv.connected and tv.saved_le_pair and tv.le_connected is not False
         return self.profile.keys_available(power_enabled=self.settings.power_enabled) if ready else []
 
     def phase(self, tv, keys):
@@ -957,8 +1136,8 @@ class Controller:
         if self.confirmation_status():
             return "confirmation"
         if keys:
-            return "ready"
-        if tv and tv.connected:
+            return "ready" if self.full_report_ready(keys) else "partial_hid"
+        if tv and tv.connected and tv.le_connected is not False:
             if any(report.ready for report in self.profile.reports.values()):
                 return "subscribed"
             if self.profile.encrypted_le:
@@ -991,6 +1170,8 @@ class Controller:
             "phase": self.phase(tv, keys),
             "tv": {"known": bool(tv), "connected": bool(tv and tv.connected),
                    "paired": bool(tv and tv.paired), "bonded": bool(tv and tv.bonded),
+                   "le_connected": tv.le_connected if tv else None,
+                   "le_paired": tv.le_paired if tv else None, "le_bonded": tv.le_bonded if tv else None,
                    "encrypted_le_observed": bool(tv and tv.connected and self.profile.encrypted_le),
                    "services_resolved": bool(tv and tv.services_resolved)},
             "advertising": self.advertising, "seconds": math.ceil(self.pair_seconds),
@@ -1004,6 +1185,7 @@ class Controller:
             "protocol": "report" if self.profile.protocol else "boot",
             "subscribed": {name: report.ready for name, report in self.profile.reports.items()},
             "suspended": self.profile.suspended, "runtime": self.runtime,
+            **self.reconnect_status(),
             "adapter": self.settings.adapter, "adapter_status": self.adapter_status,
             "last_error": self.error,
             "history": list(self.history),
@@ -1048,9 +1230,15 @@ class Controller:
                 if type(refresh) is not bool or type(visible) is not bool or (refresh and visible):
                     raise ValueError("Некорректный режим восстановления")
                 await self.reconnect(refresh, visible)
+            elif action == "recover_bond":
+                await self.start_bond_recovery()
+            elif action == "cancel_recovery":
+                await self.cancel_bond_recovery()
             elif action == "cancel":
                 if self.pairing_mode:
                     await self.close_window("operator_cancelled")
+                elif self.recovery_active:
+                    await self.cancel_bond_recovery()
                 else:
                     self.reconnect_deadline = 0
                     self.resume_on_loss = False
