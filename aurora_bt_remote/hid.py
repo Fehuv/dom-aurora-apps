@@ -19,7 +19,7 @@ from .diagnostics import runtime_status
 from .hogp import CHARACTERISTIC, KEYS, ROOT, Profile, option, uuid
 
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 PAIR_SECONDS = 120
 CONFIRM_SECONDS = 30
 BLUEZ = "org.bluez"
@@ -40,6 +40,7 @@ class Settings:
     address: str = ""
     auto_reconnect: bool = False
     remote_token: str = ""
+    power_enabled: bool = False
 
     @classmethod
     def load(cls, directory):
@@ -53,6 +54,7 @@ class Settings:
         address = options.get("tv_address", "")
         auto_reconnect = options.get("auto_reconnect", False)
         token = options.get("remote_token", "")
+        power_enabled = options.get("power_enabled", False)
         if not isinstance(adapter, str) or not re.fullmatch(r"hci[0-9]+", adapter):
             raise ValueError("Некорректный adapter, ожидается hciN")
         if not isinstance(address, str) or (address and not re.fullmatch(ADDRESS, address.upper())):
@@ -61,7 +63,9 @@ class Settings:
             raise ValueError("Некорректный auto_reconnect")
         if not isinstance(token, str) or (token and not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token)):
             raise ValueError("remote_token должен содержать 32–128 символов base64url")
-        return cls(adapter, address.upper(), auto_reconnect, token)
+        if type(power_enabled) is not bool:
+            raise ValueError("Некорректный power_enabled")
+        return cls(adapter, address.upper(), auto_reconnect, token, power_enabled)
 
 
 @dataclass(frozen=True)
@@ -913,6 +917,8 @@ class Controller:
     async def send_key(self, key):
         if not isinstance(key, str) or key not in KEYS:
             raise ValueError("Неизвестная команда HID")
+        if key == "power" and not self.settings.power_enabled:
+            raise ValueError("Команда power отключена в настройках приложения")
         if not self.registered:
             raise RuntimeError("HID не зарегистрирован")
         tv = await self.find_tv()
@@ -943,7 +949,7 @@ class Controller:
 
     def ready_keys(self, tv):
         ready = self.registered and tv and tv.connected and tv.paired and tv.bonded
-        return self.profile.keys_available() if ready else []
+        return self.profile.keys_available(power_enabled=self.settings.power_enabled) if ready else []
 
     def phase(self, tv, keys):
         if not self.settings.address:
@@ -981,6 +987,7 @@ class Controller:
             "ok": True, "ready_keys": keys,
             "version": VERSION, "registered": self.registered,
             "target_configured": bool(self.settings.address),
+            "power_enabled": self.settings.power_enabled,
             "phase": self.phase(tv, keys),
             "tv": {"known": bool(tv), "connected": bool(tv and tv.connected),
                    "paired": bool(tv and tv.paired), "bonded": bool(tv and tv.bonded),

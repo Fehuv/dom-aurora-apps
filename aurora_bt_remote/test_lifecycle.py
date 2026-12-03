@@ -1,9 +1,11 @@
 import asyncio
 import errno
+import hashlib
 import json
 import socket
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -57,9 +59,10 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(receiver.close)
         with self.assertRaises(DBusError):
             report.acquire(OTHER_PATH)
-        await self.remote.send_key("up")
-        self.assertEqual(receiver.recv(8), bytes([0, 0, 0x52, 0, 0, 0, 0, 0]))
-        self.assertEqual(receiver.recv(8), bytes(8))
+        for key, usage in [("up", 0x52), ("down", 0x51), ("left", 0x50), ("right", 0x4F)]:
+            await self.remote.send_key(key)
+            self.assertEqual(receiver.recv(8), bytes([0, 0, usage, 0, 0, 0, 0, 0]))
+            self.assertEqual(receiver.recv(8), bytes(8))
 
     async def test_boot_protocol_routes_keyboard_only(self):
         await self.remote.find_tv()
@@ -86,6 +89,114 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
             await self.remote.send_key("up")
         with self.assertRaises(BlockingIOError):
             receiver.recv(8, socket.MSG_DONTWAIT)
+
+    async def test_power_disabled_by_default_keeps_existing_consumer_keys(self):
+        await self.remote.find_tv()
+        receiver = self.remote.profile.reports["consumer"].acquire(TV_PATH)
+        self.addCleanup(receiver.close)
+        status = await self.remote.remote_status()
+        self.assertEqual(status, {"ok": True, "ready_keys": [
+            "ok", "back", "home", "menu", "volume_up", "volume_down", "mute",
+            "play_pause", "next", "previous",
+        ]})
+        with self.assertRaisesRegex(ValueError, "power"):
+            await self.remote.send_key("power")
+        with self.assertRaises(BlockingIOError):
+            receiver.recv(2)
+
+    async def test_power_writes_one_consumer_press_and_release(self):
+        self.remote.settings = replace(self.remote.settings, power_enabled=True)
+        await self.remote.find_tv()
+        consumer = self.remote.profile.reports["consumer"].acquire(TV_PATH)
+        self.addCleanup(consumer.close)
+        keyboard = self.remote.profile.reports["keyboard"].acquire(TV_PATH)
+        self.addCleanup(keyboard.close)
+        self.assertIn("power", (await self.remote.remote_status())["ready_keys"])
+        await self.remote.send_key("power")
+        self.assertEqual(consumer.recv(2), bytes.fromhex("30 00"))
+        self.assertEqual(consumer.recv(2), bytes.fromhex("00 00"))
+        for receiver in (consumer, keyboard):
+            with self.assertRaises(BlockingIOError):
+                receiver.recv(8)
+        for key in ("0x0030", "power_on", "power_off", "reset", "restart", 0x0030):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                await self.remote.send_key(key)
+
+    async def test_power_requires_the_selected_bonded_tv_and_report_subscription(self):
+        self.remote.settings = replace(self.remote.settings, power_enabled=True)
+        await self.remote.find_tv()
+        report = self.remote.profile.reports["consumer"]
+        with self.assertRaises(DBusError):
+            report.acquire(OTHER_PATH)
+        with self.assertRaisesRegex(RuntimeError, "CCCD"):
+            await self.remote.send_key("power")
+        self.assertNotIn("power", (await self.remote.remote_status())["ready_keys"])
+        objects = self.remote.manager.call_get_managed_objects.return_value
+        objects[OTHER_PATH] = device("02:00:00:00:00:02")
+        for unavailable, selected in (("unbonded", device(bonded=False)), ("unpaired", device(paired=False)),
+                                      ("disconnected", device(connected=False)), ("missing", None)):
+            objects[TV_PATH] = device()
+            await self.remote.find_tv()
+            with self.subTest(unavailable=unavailable), report.acquire(TV_PATH) as receiver:
+                if selected is None:
+                    del objects[TV_PATH]
+                else:
+                    objects[TV_PATH] = selected
+                self.assertNotIn("power", (await self.remote.remote_status())["ready_keys"])
+                with self.assertRaisesRegex(RuntimeError, "bond"):
+                    await self.remote.send_key("power")
+                if report.ready:
+                    with self.assertRaises(BlockingIOError):
+                        receiver.recv(2)
+                else:
+                    self.assertEqual(receiver.recv(2), b"")
+                report.close()
+
+    async def test_power_does_not_send_in_boot_mode_or_when_suspended(self):
+        self.remote.settings = replace(self.remote.settings, power_enabled=True)
+        await self.remote.find_tv()
+        consumer = self.remote.profile.reports["consumer"].acquire(TV_PATH)
+        self.addCleanup(consumer.close)
+        boot = self.remote.profile.reports["boot"].acquire(TV_PATH)
+        self.addCleanup(boot.close)
+        self.remote.profile.protocol = 0
+        status = await self.remote.remote_status()
+        self.assertEqual(status["ready_keys"], ["up", "down", "left", "right", "ok"])
+        with self.assertRaisesRegex(RuntimeError, "Boot"):
+            await self.remote.send_key("power")
+        self.remote.profile.protocol = 1
+        self.remote.profile.suspended = True
+        self.assertNotIn("power", (await self.remote.remote_status())["ready_keys"])
+        with self.assertRaises(RuntimeError):
+            await self.remote.send_key("power")
+        for receiver in (consumer, boot):
+            with self.assertRaises(BlockingIOError):
+                receiver.recv(8)
+
+    async def test_power_does_not_retry_after_press_when_release_fails(self):
+        self.remote.settings = replace(self.remote.settings, power_enabled=True)
+        await self.remote.find_tv()
+        report = self.remote.profile.reports["consumer"]
+        receiver = report.acquire(TV_PATH)
+        self.addCleanup(receiver.close)
+        channel_fd = report.channel.fileno()
+        original_write = hogp.os.write
+        frames = []
+
+        def fail_release(fd, value):
+            if fd == channel_fd:
+                frames.append(value)
+                if value == bytes(2):
+                    raise OSError(errno.EPIPE, "simulated lost link")
+            return original_write(fd, value)
+
+        with patch.object(hogp.os, "write", side_effect=fail_release):
+            with self.assertRaisesRegex(RuntimeError, "разорвано"):
+                await self.remote.send_key("power")
+        self.assertEqual(frames, [b"\x30\x00", b"\x00\x00"])
+        self.assertEqual(receiver.recv(2), b"\x30\x00")
+        self.assertEqual(receiver.recv(2), b"")
+        self.assertNotIn("power", (await self.remote.remote_status())["ready_keys"])
 
     async def test_disconnect_closes_old_channel_and_resets_mode(self):
         await self.remote.find_tv()
@@ -130,6 +241,8 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIn(bytes((0x85, 0x01)), hogp.REPORT_MAP)
         self.assertIn(bytes((0x85, 0x02)), hogp.REPORT_MAP)
+        self.assertEqual(hashlib.sha256(hogp.REPORT_MAP).hexdigest(),
+                         "20757dfc4afbd3cc7aac815b6e9f296f9f97baea3c38095f051244b05dd89b60")
         self.assertEqual(self.remote.profile.references["leds"].value, bytes((1, 2)))
 
     async def test_incoming_pairing_requires_system_pairability_without_writes(self):
@@ -197,11 +310,15 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         await self.remote.action("cancel", {})
         self.remote.agent_manager.call_unregister_agent.assert_awaited_once()
 
-    async def test_report_protocol_uses_android_dpad_center_and_back(self):
+    async def test_report_protocol_preserves_existing_consumer_usages(self):
         await self.remote.find_tv()
         receiver = self.remote.profile.reports["consumer"].acquire(TV_PATH)
         self.addCleanup(receiver.close)
-        for key, value in [("ok", 0x41), ("back", 0x224), ("home", 0x223)]:
+        for key, value in [
+            ("ok", 0x41), ("back", 0x224), ("home", 0x223), ("menu", 0x40),
+            ("volume_up", 0xE9), ("volume_down", 0xEA), ("mute", 0xE2),
+            ("play_pause", 0xCD), ("next", 0xB5), ("previous", 0xB6),
+        ]:
             await self.remote.send_key(key)
             self.assertEqual(receiver.recv(2), value.to_bytes(2, "little"))
             self.assertEqual(receiver.recv(2), bytes(2))
@@ -572,6 +689,19 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SettingsTests(unittest.TestCase):
+    def test_power_requires_explicit_boolean_opt_in(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            self.assertFalse(hid.Settings.load(path).power_enabled)
+            options = path / "options.json"
+            for setting, enabled in (({}, False), ({"power_enabled": False}, False), ({"power_enabled": True}, True)):
+                options.write_text(json.dumps(setting))
+                self.assertIs(hid.Settings.load(path).power_enabled, enabled)
+            for invalid in ("true", 1, None):
+                options.write_text(json.dumps({"power_enabled": invalid}))
+                with self.assertRaisesRegex(ValueError, "power_enabled"):
+                    hid.Settings.load(path)
+
     def test_empty_config_never_arms_hid_or_trusts_legacy_target(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)

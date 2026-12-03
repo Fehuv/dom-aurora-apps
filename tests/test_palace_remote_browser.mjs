@@ -8,8 +8,8 @@ import test from "node:test";
 const sources = process.env.AURORA_LIVE_RESOURCES;
 const baseline = process.env.AURORA_TEST_BASELINE === "1";
 const engine = process.env.AURORA_BROWSER_ENGINE || "chromium";
-const hardwareUi = process.env.AURORA_HARDWARE_UI === "1";
-const bluetoothSlug = process.env.AURORA_TEST_APP_SLUG || "fixture_aurora_bt_remote";
+const powerUi = process.env.AURORA_POWER_UI === "1";
+const hardwareUi = powerUi || process.env.AURORA_HARDWARE_UI === "1";
 const cardTag = process.env.AURORA_CARD_KIND === "panel"
   ? "aurora-palace-universal-tv-v19" : "aurora-palace-tv-tile-v1";
 const require = createRequire(import.meta.url);
@@ -37,6 +37,9 @@ test(cardTag + " retains the active remote and never queues clicks", {skip: !sou
       });
     });
     const load = name => readFile(path.join(sources, name), "utf8");
+    const powerBase = powerUi ? await load("candidate.js") : null;
+    const bluetoothSlug = process.env.AURORA_TEST_APP_SLUG ||
+      powerBase?.match(/,"([a-z0-9_]+)"\)\);$/m)?.[1] || "fixture_aurora_bt_remote";
     const v13 = await load("r58.js");
     const roomCode = await load("r50.js");
     const ids = [...roomCode.matchAll(/'(media_player\.[a-z0-9_]+)'/g)].map(match => match[1]);
@@ -45,9 +48,13 @@ test(cardTag + " retains the active remote and never queues clicks", {skip: !sou
     assert.ok(ids.length >= 5 && screens.length === 3 && nativeRemotes.length === 2);
     for (const index of [45, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 58, 59, 60, 61, 63, 64]) {
       let content = await load("r" + index + ".js");
-      if (index === 64 && !baseline) {
+      if (index === 64 && powerUi && baseline) content = powerBase;
+      else if (index === 64 && !baseline) {
         if (process.env.AURORA_CANDIDATE) content = await readFile(process.env.AURORA_CANDIDATE, "utf8");
-        else if (hardwareUi) {
+        else if (powerUi) {
+          const {preparePowerUpdate} = await import("../lovelace/prepare-palace-power-update.mjs");
+          content = preparePowerUpdate(powerBase).source;
+        } else if (hardwareUi) {
           const {prepareHardwareUpdate} = await import("../lovelace/prepare-palace-hardware-update.mjs");
           content = prepareHardwareUpdate(content, bluetoothSlug).source;
         } else {
@@ -205,15 +212,16 @@ test(cardTag + " retains the active remote and never queues clicks", {skip: !sou
     assert.equal(await page.evaluate(() => window.fixture.button("Bluetooth").hidden), false);
     assert.equal(await page.evaluate(() => window.fixture.tabFocused), true);
     assert.deepEqual(await page.evaluate(() => window.fixture.commands.at(-1)),
-      ["switch", "turn_on", {}, {entity_id: screens[0]}, ...(hardwareUi && !baseline ? [false] : [])]);
-    if (hardwareUi) await verifyHardwareUi(page, engine);
+      ["switch", "turn_on", {}, {entity_id: screens[0]}, ...(hardwareUi && (!baseline || powerUi) ? [false] : [])]);
+    if (hardwareUi) await verifyHardwareUi(page, engine, bluetoothSlug);
+    if (powerUi) await verifyLocalPowerUi(page, nativeRemotes[1]);
   } finally {
     await browser.close();
   }
 });
 
 
-async function verifyHardwareUi(page, engine) {
+async function verifyHardwareUi(page, engine, bluetoothSlug) {
   const artifactDir = process.env.AURORA_BROWSER_SCREENSHOTS;
   const shot = async name => {
     if (artifactDir) await page.locator("dialog.yt-preview").screenshot({
@@ -396,4 +404,107 @@ async function verifyHardwareUi(page, engine) {
   await back.tap();
   assert.deepEqual(await page.evaluate(() => [window.fixture.card.subpage, window.fixture.card.selectedRoom, window.fixture.card.ytDialog.open]),
     ["remote", 1, true]);
+}
+
+async function verifyLocalPowerUi(page, bedroomRemote) {
+  const names = {on: "Включить ТВ", off: "Выключить ТВ"};
+  const dialog = page.locator("dialog.yt-preview");
+  const on = dialog.getByRole("button", {name: names.on, exact: true});
+  const off = dialog.getByRole("button", {name: names.off, exact: true});
+  const status = dialog.locator(".aurora-local-power-status");
+  await page.evaluate(() => window.fixture.card.selectRoom(0));
+  await page.setViewportSize({width: 320, height: 700});
+  assert.equal(await on.count(), 1);
+  assert.equal(await off.count(), 1);
+  assert.equal(await on.isEnabled(), false);
+  assert.equal(await off.isEnabled(), false);
+  assert.ok(await dialog.evaluate(element => element.scrollWidth - element.clientWidth <= 1));
+
+  await page.evaluate(() => {
+    const f = window.fixture, c = f.card;
+    f.powerStart = f.commands.length;
+    c.hass = {...c._h, services: {...c._h.services, aurora_bt_remote: {...c._h.services.aurora_bt_remote, set_power: {}}}};
+    f.update(f.remote, "on", {power_state: "unknown", power_on_available: true, power_off_available: true, power_pending: false});
+    f.button("Включить ТВ").click();
+    f.button("Выключить ТВ").click();
+  });
+  assert.match(await status.textContent(), /состояние.*неизвестно/i);
+  assert.equal(await page.evaluate(() => window.fixture.commands.length - window.fixture.powerStart), 0);
+  assert.equal(await off.isEnabled(), false);
+
+  await page.evaluate(() => {
+    const f = window.fixture;
+    f.update(f.remote, "off", {power_state: "on", power_on_available: false, power_off_available: true});
+    f.button("Выключить ТВ").focus();
+  });
+  assert.equal(await on.isEnabled(), false);
+  assert.equal(await off.isEnabled(), true);
+  await off.tap();
+  await page.evaluate(() => {
+    const f = window.fixture;
+    f.button("Выключить ТВ").click();
+    f.button("Выключить ТВ").focus();
+    f.update(f.screen, "off", {});
+    f.update(f.remote, "off", {power_pending: true});
+  });
+  assert.ok(await off.evaluate(button => button.getRootNode().activeElement === button));
+  assert.equal(await on.isEnabled(), false);
+  assert.equal(await off.isEnabled(), false);
+  assert.match(await status.textContent(), /ожидается подтверждение/i);
+  assert.equal(await page.evaluate(() => window.fixture.commands.length - window.fixture.powerStart), 1);
+  assert.deepEqual(await page.evaluate(() => window.fixture.commands.at(-1)),
+    ["aurora_bt_remote", "set_power", {state: "off"}, undefined, false]);
+  await page.evaluate(() => {
+    const f = window.fixture;
+    // The service result and the state subscription can be delivered separately.
+    f.update(f.remote, "off", {power_pending: false});
+    f.pending.shift().resolve();
+  });
+  assert.match(await status.textContent(), /выключение.*подтверждено/i);
+  assert.doesNotMatch(await status.textContent(), /ТВ включён/i);
+  assert.equal(await off.isEnabled(), false);
+  await page.evaluate(() => {
+    const f = window.fixture;
+    f.button("Выключить ТВ").click();
+    f.update(f.remote, "off", {power_state: "off", power_on_available: true, power_off_available: false});
+  });
+  assert.equal(await page.evaluate(() => window.fixture.commands.length - window.fixture.powerStart), 1);
+
+  await dialog.getByRole("button", {name: "Просмотр", exact: true}).tap();
+  assert.equal(await on.isEnabled(), true);
+  assert.equal(await off.isEnabled(), false);
+  assert.ok(await dialog.evaluate(element => element.scrollWidth - element.clientWidth <= 1));
+  await on.tap();
+  assert.deepEqual(await page.evaluate(() => window.fixture.commands.at(-1)),
+    ["aurora_bt_remote", "set_power", {state: "on"}, undefined, false]);
+  await page.evaluate(() => {
+    const f = window.fixture;
+    f.update(f.remote, "off", {power_pending: true});
+    f.pending.shift().reject(new Error("Fixture private details"));
+  });
+  assert.match(await status.textContent(), /не подтверждено.*проверьте/i);
+  assert.doesNotMatch(await status.textContent(), /Fixture private/);
+  assert.equal(await on.isEnabled(), false);
+  assert.equal(await page.evaluate(() => window.fixture.commands.length - window.fixture.powerStart), 2);
+
+  await page.evaluate(() => {
+    const f = window.fixture;
+    f.update(f.remote, "off", {power_pending: false});
+  });
+  await on.tap();
+  await page.evaluate(() => {
+    const f = window.fixture;
+    f.card.selectRoom(1);
+    f.card.subpage = "remote";
+    f.card.renderVideo();
+    f.pending.shift().resolve();
+  });
+  assert.equal(await status.count(), 0);
+  await page.evaluate(() => { window.confirm = () => true; });
+  await dialog.getByRole("button", {name: "Питание", exact: true}).tap();
+  assert.deepEqual(await page.evaluate(() => window.fixture.commands.at(-1)),
+    ["remote", "turn_off", {}, {entity_id: bedroomRemote}]);
+  const commands = await page.evaluate(() => window.fixture.commands.slice(window.fixture.powerStart));
+  assert.equal(commands.filter(([domain, action]) => domain === "aurora_bt_remote" && action === "set_power").length, 3);
+  assert.equal(commands.some(([domain, action]) => domain === "media_player" && /turn_(?:on|off)/.test(action)), false);
 }

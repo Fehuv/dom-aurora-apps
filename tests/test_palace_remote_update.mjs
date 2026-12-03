@@ -4,6 +4,7 @@ import test from "node:test";
 
 import {prepareRemoteUpdate} from "../lovelace/prepare-palace-remote-update.mjs";
 import {prepareHardwareUpdate} from "../lovelace/prepare-palace-hardware-update.mjs";
+import {preparePowerUpdate} from "../lovelace/prepare-palace-power-update.mjs";
 
 const v19 = `  p14Poll() {
     if (!this.p14Active() || state.busy) return;
@@ -42,4 +43,17 @@ test("the hardware update changes only the verified registration and reverses by
   assert.throws(() => prepareHardwareUpdate(`// ${edits[0].old}\n${stable}`, "fixture_aurora_bt_remote"), /unambiguous/);
   assert.throws(() => prepareHardwareUpdate(source, "fixture_aurora_bt_remote"), /one stabilized/);
   assert.throws(() => prepareHardwareUpdate(stable, "../admin"), /app slug/);
+});
+
+test("the local power update composes with the hardware release using one reversible edit", () => {
+  const stable = prepareRemoteUpdate(v19, v13).source;
+  const hardware = prepareHardwareUpdate(stable, "fixture_aurora_bt_remote").source;
+  const {source, edits: [edit, ...extra]} = preparePowerUpdate(hardware);
+  assert.equal(extra.length, 0);
+  assert.equal(source.replace(edit.new, () => edit.old), hardware);
+  assert.ok(source.includes("The current camera code is opaque to the updater"));
+  assert.throws(() => preparePowerUpdate(stable), /hardware v19 registration/);
+  assert.throws(() => preparePowerUpdate(source), /hardware v19 registration/);
+  assert.throws(() => preparePowerUpdate(`// ${edit.old}\n${hardware}`), /unambiguous/);
+  assert.throws(() => preparePowerUpdate(hardware.replace(edit.old, `${edit.old}\n${edit.old}`)), /hardware v19 registration/);
 });
