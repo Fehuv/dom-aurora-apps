@@ -3,6 +3,7 @@ import {createHash} from "node:crypto";
 import test from "node:test";
 
 import {prepareRemoteUpdate} from "../lovelace/prepare-palace-remote-update.mjs";
+import {prepareHardwareUpdate} from "../lovelace/prepare-palace-hardware-update.mjs";
 
 const v19 = `  p14Poll() {
     if (!this.p14Active() || state.busy) return;
@@ -28,4 +29,17 @@ test("both exact edits can be undone byte for byte", () => {
 test("unknown or ambiguous baselines cannot generate an update", () => {
   assert.throws(() => prepareRemoteUpdate(v19 + v19, v13), /unique match/);
   assert.throws(() => prepareRemoteUpdate(v19, "const screenIds = [];"), /Unknown v13/);
+});
+
+test("the hardware update changes only the verified registration and reverses byte for byte", () => {
+  const stable = prepareRemoteUpdate(v19, v13).source;
+  const {source, edits} = prepareHardwareUpdate(stable, "fixture_aurora_bt_remote");
+  assert.equal(edits.length, 1);
+  assert.match(source, /"fixture_aurora_bt_remote"/);
+  assert.ok(source.startsWith(stable.slice(0, stable.indexOf(edits[0].old))));
+  const restored = source.replace(edits[0].new, () => edits[0].old);
+  assert.equal(digest(restored), digest(stable));
+  assert.throws(() => prepareHardwareUpdate(`// ${edits[0].old}\n${stable}`, "fixture_aurora_bt_remote"), /unambiguous/);
+  assert.throws(() => prepareHardwareUpdate(source, "fixture_aurora_bt_remote"), /one stabilized/);
+  assert.throws(() => prepareHardwareUpdate(stable, "../admin"), /app slug/);
 });
