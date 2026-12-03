@@ -39,6 +39,7 @@ KEYS = {
     "play_pause": ("consumer", 0xCD),
     "next": ("consumer", 0xB5),
     "previous": ("consumer", 0xB6),
+    "power": ("consumer", 0x0030),
 }
 
 
@@ -305,12 +306,13 @@ class Profile:
         names = ("keyboard", "consumer") if self.protocol else ("boot",)
         return all(self.reports[name].ready for name in names)
 
-    def keys_available(self):
+    def keys_available(self, *, power_enabled=False):
         if self.suspended:
             return []
         return [
             key for key in KEYS
-            if (report := self.report_for(key)[0]) is not None and report.ready
+            if (key != "power" or power_enabled)
+            and (report := self.report_for(key)[0]) is not None and report.ready
         ]
 
     def report_for(self, key):
