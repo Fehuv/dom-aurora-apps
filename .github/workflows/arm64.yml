@@ -6,8 +6,8 @@ on:
       - 'aurora_bt_remote/**'
       - 'aurora_hci_monitor/**'
       - 'custom_components/**'
-      - 'tests/**'
       - 'lovelace/**'
+      - 'tests/**'
       - '.github/workflows/arm64.yml'
   workflow_dispatch:
 
@@ -35,3 +35,18 @@ jobs:
 
       - name: Test Lovelace patch preparation and rollback
         run: node --test tests/test_palace_remote_update.mjs
+
+  ha-core-service:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test role permissions and service dispatch on HA Core
+        run: |
+          docker run --rm --network none \
+            --add-host=fixture-aurora-bt-remote.local.hass.io:127.0.0.1 \
+            --mount "type=bind,src=$PWD,dst=/work,readonly" --workdir /work \
+            --entrypoint python ghcr.io/home-assistant/home-assistant:2026.11.3 \
+            -m unittest discover -s tests/ha_core -v
+      - name: Test Lovelace commands and diagnostic controls
+        run: node --test tests/test_lovelace_v19.mjs
