@@ -73,7 +73,9 @@ function render() {
   pairingResult.hidden = !result;
   diagnostics.textContent = JSON.stringify(status, null, 2);
   for (const button of keyButtons) {
-    button.disabled = busy || !status.ready_keys?.includes(button.dataset.key);
+    const key = button.dataset.key;
+    if (key === "power") button.hidden = !status.power_enabled;
+    button.disabled = busy || !status.ready_keys?.includes(key);
   }
   for (const button of actionButtons) {
     const action = button.dataset.action;
@@ -186,7 +188,13 @@ async function decide(accept) {
 
 approve.onclick = () => decide(true);
 decline.onclick = () => decide(false);
-for (const button of keyButtons) button.onclick = () => act("key", {key: button.dataset.key});
+for (const button of keyButtons) {
+  button.onclick = () => {
+    const key = button.dataset.key;
+    if (key === "power" && !window.confirm("Отправить команду переключения питания выбранному ТВ?")) return;
+    return act("key", {key});
+  };
+}
 for (const button of actionButtons) {
   button.onclick = () => act(button.dataset.action, {
     refresh: button.dataset.refresh === "true",

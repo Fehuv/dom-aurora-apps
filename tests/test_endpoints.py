@@ -65,6 +65,20 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.remote.action.assert_awaited_once_with("key", {"key": "up"})
 
+    async def test_remote_power_requires_token_and_only_accepts_a_key_field(self):
+        headers = {"Content-Type": "application/json"}
+        request = '{"key":"power"}'
+        self.assertEqual((await self.request("POST", "/remote/key", request, headers))[0], 403)
+        headers["Authorization"] = "Bearer invalid"
+        self.assertEqual((await self.request("POST", "/remote/key", request, headers))[0], 403)
+        headers["Authorization"] = f"Bearer {TOKEN}"
+        for extra in ({"usage": 0x30}, {"target": "other"}, {"tv_address": "other"}):
+            data = json.dumps({"key": "power", **extra})
+            self.assertEqual((await self.request("POST", "/remote/key", data, headers))[0], 400)
+        self.remote.action.assert_not_called()
+        self.assertEqual((await self.request("POST", "/remote/key", request, headers))[0], 200)
+        self.remote.action.assert_awaited_once_with("key", {"key": "power"})
+
     async def test_ingress_serves_panel_and_requires_action_header(self):
         with patch.object(web, "SUPERVISOR_INGRESS", "127.0.0.1"):
             status, panel = await self.request("GET", "/")

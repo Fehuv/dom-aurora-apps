@@ -143,6 +143,9 @@ class HTTP(BaseHTTPRequestHandler):
         except (ValueError, TimeoutError):
             self.reject(HTTPStatus.BAD_REQUEST, "Некорректное тело JSON")
             return
+        if action == "key" and set(data) != {"key"}:
+            self.reject(HTTPStatus.BAD_REQUEST, "Для команды HID нужно только поле key")
+            return
         try:
             result = self.run_on_loop(self.run_action(action, data, remote), timeout=5 if remote else 55)
         except ValueError as exc:
