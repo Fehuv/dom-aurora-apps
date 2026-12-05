@@ -1,0 +1,27 @@
+{
+  "title": "Yandex Smart Home Manager",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Inventory source",
+        "description": "Both sources are read-only.",
+        "menu_options": {
+          "station": "Yandex Station local cache",
+          "official": "Official Yandex API"
+        }
+      },
+      "station": {
+        "title": "Yandex Station local cache",
+        "description": "Only objects already loaded by a compatible Yandex Station entry are read. Completeness and age are unknown."
+      },
+      "reauth_confirm": {
+        "title": "Reauthorize Yandex OAuth",
+        "description": "Sign in with iot:view. A successful sign-in starts a new cache for the selected account."
+      }
+    },
+    "abort": {
+      "already_configured": "The local cache reader is already configured.",
+      "authorization_rejected": "Authorization was declined."
+    }
+  }
+}

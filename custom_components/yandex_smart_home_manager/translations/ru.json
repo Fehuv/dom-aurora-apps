@@ -1,0 +1,27 @@
+{
+  "title": "Yandex Smart Home Manager",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Источник инвентаризации",
+        "description": "Оба источника доступны только для чтения.",
+        "menu_options": {
+          "station": "Локальный кеш Yandex Station",
+          "official": "Официальный API Яндекса"
+        }
+      },
+      "station": {
+        "title": "Локальный кеш Yandex Station",
+        "description": "Читаются только уже загруженные объекты совместимой Yandex Station. Возраст и полнота данных неизвестны."
+      },
+      "reauth_confirm": {
+        "title": "Повторная авторизация Yandex OAuth",
+        "description": "Войдите вручную с разрешением iot:view. После успешного входа будет создан новый кеш для выбранного аккаунта."
+      }
+    },
+    "abort": {
+      "already_configured": "Чтение локального кеша уже настроено.",
+      "authorization_rejected": "Пользователь не предоставил разрешение."
+    }
+  }
+}
