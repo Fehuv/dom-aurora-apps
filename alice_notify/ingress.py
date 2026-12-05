@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 
 from alice_notify.api import app as upstream_api
 from alice_notify.service import get_client
+from scenario_plans import ScenarioPlans
 
 os.umask(0o077)
 DATA = Path("/data")
@@ -74,6 +75,7 @@ def authorize_worker():
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 worker = None
 nonce = secrets.token_urlsafe(32)
+plans = ScenarioPlans(get_client, DATA / "scenario-receipts")
 
 
 def login_status():
@@ -89,7 +91,7 @@ def login_status():
 @app.middleware("http")
 async def guard(request: Request, call_next):
     # HA web UI is only reachable through the Supervisor. An independently
-    # configured bearer credential allows internal read-only API clients.
+    # configured bearer credential allows internal inventory reads and local plan staging.
     # No trust in forwarded headers or arbitrary private IP addresses.
     if not request.client or request.client.host != SUPERVISOR_IP:
         try:
@@ -98,14 +100,15 @@ async def guard(request: Request, call_next):
             token = ""
         path = request.url.path
         allowed = request.method == "GET" and (
-            path in {"/health", "/status", "/households", "/devices", "/scenarios"}
+            path in {"/health", "/status", "/households", "/devices", "/scenarios", "/scenario-plans"}
             or re.fullmatch(r"/scenarios/[A-Za-z0-9_-]{1,128}", path)
         )
+        allowed = allowed or (request.method == "POST" and path == "/scenario-plans")
         supplied = request.headers.get("authorization", "")
         if not (allowed and isinstance(token, str) and len(token) >= 32
                 and hmac.compare_digest(supplied, "Bearer " + token)):
             return JSONResponse({"error": "ingress_or_authenticated_read_only_api"}, status_code=403)
-    # No Yandex mutations or other upstream functions are registered in this build.
+    # Only the local administrator approval route can issue an upstream mutation.
     try:
         response = await call_next(request)
     except Exception as exc:
@@ -119,12 +122,12 @@ async def guard(request: Request, call_next):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "mode": "read_only"}
+    return {"status": "ok", "mode": "scenario_approval"}
 
 
 @app.get("/status")
 async def status():
-    return {"status": login_status(), "mode": "read_only"}
+    return {"status": login_status(), "mode": "scenario_approval"}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -133,6 +136,7 @@ async def home():
     refresh = ""
     if state == "token_saved":
         content = '<p>Токен сохранён. Проверьте чтение данных:</p><p><a href="households">Дома и устройства</a> · <a href="scenarios">Сценарии</a></p>'
+        content += plans.html(nonce)
     elif state in {"awaiting_confirmation", "starting_login"}:
         refresh = '<meta http-equiv="refresh" content="4">'
         content = '<p>Откройте приложение Яндекс на телефоне и подтвердите вход. Не отправляйте QR или токен в чат.</p>'
@@ -145,7 +149,7 @@ async def home():
         if state == "login_failed":
             content += '<p>Вход не завершён. Можно повторить.</p>'
         content += f'<form method="post" action="authorize"><input type="hidden" name="nonce" value="{nonce}"><button type="submit">Войти в Яндекс по QR</button></form>'
-    return '<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' + refresh + '<title>Alice Notify</title><body style="font:18px system-ui;padding:20px;max-width:650px;margin:auto"><h1>Alice Notify</h1><p>Первый запуск — только чтение. Pixel и Mac не используются.</p>' + content + '</body></html>'
+    return '<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' + refresh + '<title>Alice Notify</title><body style="font:18px system-ui;padding:20px;max-width:650px;margin:auto"><h1>Alice Notify</h1><p>Доступ к Яндексу через HA. Изменения сценариев — только после подтверждения плана.</p>' + content + '</body></html>'
 
 
 @app.post("/authorize")
@@ -214,6 +218,46 @@ async def scenario(scenario_id: str):
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", scenario_id):
         raise HTTPException(400, "Invalid scenario id")
     return await upstream_api.get_scenario(scenario_id)
+
+
+@app.get("/scenario-plans")
+async def scenario_plan_status():
+    require_login()
+    return plans.public()
+
+
+@app.post("/scenario-plans")
+async def prepare_scenario_plan(request: Request):
+    require_login()
+    raw = await request.body()
+    if len(raw) > 70000:
+        raise HTTPException(413)
+    try:
+        body = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise HTTPException(400, "Invalid JSON")
+    return await plans.prepare(body)
+
+
+@app.post("/scenario-plans/resolve")
+async def resolve_scenario_plan(request: Request):
+    # This route is not available using the internal API bearer.
+    require_login()
+    if not request.client or request.client.host != SUPERVISOR_IP:
+        raise HTTPException(403)
+    if not request.headers.get("content-type", "").startswith("application/x-www-form-urlencoded"):
+        raise HTTPException(400)
+    raw = await request.body()
+    if len(raw) > 1024:
+        raise HTTPException(400)
+    fields = parse_qs(raw.decode("utf-8", errors="replace"))
+    provided = fields.get("nonce", [""])[0]
+    plan_id = fields.get("plan_id", [""])[0]
+    choice = fields.get("choice", [""])[0]
+    if not hmac.compare_digest(provided, nonce) or choice not in {"approve", "cancel"}:
+        raise HTTPException(403)
+    await plans.resolve(plan_id, choice == "approve")
+    return RedirectResponse("../", status_code=303)
 
 
 if __name__ == "__main__":
