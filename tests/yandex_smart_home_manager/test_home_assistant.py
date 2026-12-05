@@ -246,7 +246,18 @@ async def test_real_config_flow_http_websocket_services_and_unload(ha, cloud_fix
         services = next(
             service["services"] for service in catalog if service["domain"] == DOMAIN
         )
-        assert len(services) == 7
+        assert set(services) == {
+            "inventory_summary",
+            "list_devices",
+            "get_device",
+            "list_scenarios",
+            "get_scenario",
+            "audit",
+            "refresh_inventory",
+            "pixel_status",
+            "pixel_navigate",
+            "pixel_stop",
+        }
         assert services["inventory_summary"]["response"]["optional"] is False
         limit_selector = services["list_devices"]["fields"]["limit"]["selector"][
             "number"
@@ -574,3 +585,194 @@ async def test_concurrent_refresh_performs_single_read(ha, snapshot, monkeypatch
     assert await pending == "refreshed"
     assert runtime.current[0]["account"] == snapshot["account"]
     await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_pixel_pairing_and_verified_navigation_over_tls(ha, monkeypatch, caplog):
+    """Exercise the native HA setup, real TLS, and the same client used on Pixel."""
+    import secrets
+    from hashlib import sha256
+    from ipaddress import IPv4Network
+
+    from test_pixel_executor import HOME, SCENARIOS, ui
+
+    from custom_components.yandex_smart_home_manager import pixel_bridge
+    from custom_components.yandex_smart_home_manager.pixel_flow import PIXEL_BRIDGE
+    from tools import yshm_pixel as pixel
+
+    core, origin = ha
+    # The test binds loopback. The production interface only accepts RFC1918.
+    allowed = (IPv4Network("127.0.0.0/8"),)
+    monkeypatch.setattr(pixel_bridge, "PRIVATE_NETWORKS", allowed)
+    monkeypatch.setattr(pixel, "LAN", allowed)
+    await core.config_entries.async_add(
+        entry("yandex_station", {}, unique_id="fixture-station")
+    )
+    managed = await install_station_reader(core)
+    bridge = core.data[PIXEL_BRIDGE]
+    assert bridge.status()["listening"] is False
+    admin, token = await authorization(core, GROUP_ID_ADMIN)
+    _, viewer_token = await authorization(core, GROUP_ID_USER)
+    key = secrets.token_urlsafe(32)
+    digest = sha256(key.encode("ascii")).hexdigest()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    endpoint = f"{origin}/api/config/config_entries/options/flow"
+    headers = {"Authorization": f"Bearer {token}"}
+    async with ClientSession() as client:
+        async with client.post(
+            endpoint, headers=headers, json={"handler": managed.entry_id}
+        ) as response:
+            assert response.status == 200
+            flow = await response.json()
+        assert flow["type"] == "menu"
+        flow_url = f"{endpoint}/{flow['flow_id']}"
+        async with client.post(
+            flow_url, headers=headers, json={"next_step_id": "pixel_pair"}
+        ) as response:
+            assert (await response.json())["step_id"] == "pixel_pair"
+        async with client.post(
+            flow_url,
+            headers=headers,
+            json={
+                "address": "127.0.0.1",
+                "port": port,
+                "fingerprint": digest,
+            },
+        ) as response:
+            form = await response.json()
+        assert form["step_id"] == "pixel_ticket"
+        address, fingerprint = form["description_placeholders"]["ticket"].split()
+        assert address == f"127.0.0.1:{port}" and len(fingerprint) == 64
+        assert key not in json.dumps(form)
+        async with client.post(
+            f"{origin}/api/services/{DOMAIN}/pixel_status?return_response",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+            json={},
+        ) as response:
+            assert response.status in (400, 401, 403)
+
+    channel = pixel.PinnedChannel("127.0.0.1", port, fingerprint, key)
+    with pytest.raises(pixel.Failure, match="authorization_failed"):
+        await asyncio.to_thread(channel.request, "start", screen="home")
+    wrong = pixel.PinnedChannel("127.0.0.1", port, "0" * 64, key)
+    with pytest.raises(pixel.Failure, match="wrong_tls_peer"):
+        await asyncio.to_thread(wrong.request, "pair")
+    assert bridge.status()["paired"] is False
+    assert await asyncio.to_thread(channel.request, "pair") == {"ok": True}
+    with pytest.raises(pixel.Failure, match="pairing_rejected"):
+        await asyncio.to_thread(channel.request, "pair")
+
+    async def service(name, data=None):
+        return await core.services.async_call(
+            DOMAIN,
+            name,
+            data or {},
+            blocking=True,
+            return_response=True,
+            context=Context(user_id=admin.id),
+        )
+
+    assert (await service("pixel_status"))["active"] is False
+
+    class SyntheticPhone:
+        opened = False
+        taps = 0
+
+        def open(self):
+            self.opened = True
+
+        def screen(self, timeout=12):
+            assert self.opened and timeout > 0
+            return pixel.parse_ui(ui(SCENARIOS if self.taps else HOME))
+
+        def tap(self, target, expires):
+            assert target == (120, 170) and pixel.now_boot() < expires
+            self.taps += 1
+
+    phone = SyntheticPhone()
+    runner = asyncio.create_task(asyncio.to_thread(pixel.run_session, phone, channel))
+    async with asyncio.timeout(6):
+        while not (await service("pixel_status"))["active"]:
+            await asyncio.sleep(0.025)
+    result = await service("pixel_navigate", {"operation": "open_scenarios"})
+    assert result == {
+        "operation": "open_scenarios",
+        "result": "verified",
+        "before": "home",
+        "after": "scenarios",
+    }
+    assert (await service("pixel_navigate", {"operation": "open_scenarios"}))[
+        "result"
+    ] == "already_verified"
+    assert phone.taps == 1
+    await service("pixel_stop")
+    with pytest.raises(pixel.Failure, match="session_inactive"):
+        await asyncio.wait_for(runner, 6)
+    assert not (await service("pixel_status"))["active"]
+    assert key not in caplog.text
+    assert key not in json.dumps(await bridge.store.async_load())
+
+    await core.config_entries.async_reload(managed.entry_id)
+    assert (await service("pixel_status"))["paired"]
+    assert not (await service("pixel_status"))["active"]
+
+    assert await bridge.disable() is None
+    assert not (await service("pixel_status"))["listening"]
+
+
+@pytest.mark.asyncio
+async def test_pixel_drops_stale_or_replayed_jobs(ha, monkeypatch):
+    """Validate server freshness and one-writer behavior independently of Chrome."""
+    from time import monotonic
+
+    from probatio import Invalid
+
+    from custom_components.yandex_smart_home_manager import pixel_bridge
+    from custom_components.yandex_smart_home_manager.pixel_bridge import BridgeFailure
+    from custom_components.yandex_smart_home_manager.pixel_flow import PIXEL_BRIDGE
+
+    core, _ = ha
+    await install_station_reader(core)
+    bridge = core.data[PIXEL_BRIDGE]
+    assert "session" in bridge._start("home")
+    session = bridge.session
+    pending = asyncio.create_task(bridge.navigate("open_scenarios"))
+    await asyncio.sleep(0)
+    with pytest.raises(BridgeFailure, match="operation_in_progress"):
+        await bridge.navigate("open_scenarios")
+    assert bridge._poll(session, "device") == {"error": "stale_screen"}
+    assert (await pending)["result"] == "stale_screen"
+    assert not bridge.status()["active"]
+
+    assert "session" in bridge._start("home")
+    session = bridge.session
+    session.heartbeat = monotonic() - 31
+    with pytest.raises(BridgeFailure, match="no_active_session"):
+        await bridge.navigate("open_scenarios")
+
+    assert "session" in bridge._start("home")
+    pending = asyncio.create_task(bridge.navigate("open_scenarios"))
+    await asyncio.sleep(0)
+    job = bridge._poll(bridge.session, "home")
+    assert bridge._claim(job["job"], "home")["ok"]
+    assert bridge._claim(job["job"], "home") == {"error": "claim_rejected"}
+    assert (await pending)["result"] == "claim_rejected"
+    assert not bridge.status()["active"]
+
+    assert "session" in bridge._start("home")
+    monkeypatch.setattr(pixel_bridge, "JOB_WINDOW", 0.02)
+    assert (await bridge.navigate("open_scenarios"))["result"] == "operation_timeout"
+    assert not bridge.status()["active"]
+
+    admin, _ = await authorization(core, GROUP_ID_ADMIN)
+    with pytest.raises(Invalid):
+        await core.services.async_call(
+            DOMAIN,
+            "pixel_navigate",
+            {"operation": "open_scenarios; arbitrary"},
+            blocking=True,
+            return_response=True,
+            context=Context(user_id=admin.id),
+        )

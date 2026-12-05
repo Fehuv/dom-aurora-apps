@@ -23,5 +23,43 @@
       "already_configured": "The local cache reader is already configured.",
       "authorization_rejected": "Authorization was declined."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Pixel local channel",
+        "menu_options": {
+          "pixel_pair": "Pair Pixel",
+          "pixel_disable": "Disconnect Pixel"
+        }
+      },
+      "pixel_pair": {
+        "title": "Pair a local Pixel",
+        "description": "Use a trusted LAN. Opening a new pairing window revokes the existing peer.",
+        "data": {
+          "address": "Home Assistant LAN IPv4",
+          "port": "TCP port",
+          "fingerprint": "Public Pixel fingerprint"
+        }
+      },
+      "pixel_ticket": {
+        "title": "Verify the bridge on Pixel",
+        "description": "Copy the endpoint and public certificate fingerprint to Termux. The pairing window lasts five minutes.\n\n`{ticket}`"
+      },
+      "pixel_disable": {
+        "title": "Disconnect Pixel",
+        "description": "Revoke the paired peer and close the TLS listener."
+      }
+    },
+    "error": {
+      "invalid_lan_address": "Specify an explicit private IPv4 address of HA.",
+      "invalid_port": "Use a TCP port from 1024 to 65535.",
+      "invalid_fingerprint": "Copy the 64 hexadecimal characters shown on Pixel.",
+      "listener_unavailable": "Unable to open the listener on that address and port."
+    },
+    "abort": {
+      "pixel_local_admin_required": "Pairing requires a local HA administrator session.",
+      "pixel_storage_failed": "The listener is closed. Could not persist peer revocation."
+    }
   }
 }

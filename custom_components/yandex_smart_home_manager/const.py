@@ -1,7 +1,7 @@
 """Constants for the read-only inventory."""
 
 DOMAIN = "yandex_smart_home_manager"
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 SOURCE_STATION = "station_cache"
 SOURCE_OAUTH = "official_api"
 STATION = "yandex_station"
