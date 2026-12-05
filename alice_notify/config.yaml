@@ -1,7 +1,7 @@
 name: Alice Notify
-version: "0.1.0-ha2"
+version: "0.1.0-ha3"
 slug: alice_notify
-description: Original alice-notify client, private HA ingress and read-only inventory
+description: Original alice-notify client, private HA ingress, inventory and approved scenario plans
 url: https://github.com/SelfHarmony/alice-notify
 arch:
   - aarch64
