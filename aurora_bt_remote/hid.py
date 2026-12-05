@@ -1117,7 +1117,8 @@ class Controller:
                         "elapsed_seconds": int((attempt.ended or now) - attempt.started),
                         "remaining_seconds": math.ceil(max(0, attempt.deadline - now)) if self.recovery_active else 0}
         recovery["attempts"] = self.recovery_attempts
-        return {"bond_recovery": recovery, "passive_reconnect": passive}
+        return {"bond_recovery": recovery, "passive_reconnect": passive,
+                "bluetooth_enabled": self.bluetooth_enabled}
 
     def window_end_reason(self):
         if not self.pairing_mode:
@@ -1256,7 +1257,6 @@ class Controller:
         keys = self.ready_keys(tv)
         return {
             "ok": True, "ready_keys": keys,
-            "bluetooth_enabled": self.bluetooth_enabled,
             "version": VERSION, "registered": self.registered,
             "target_configured": bool(self.settings.address),
             "power_enabled": self.settings.power_enabled,
