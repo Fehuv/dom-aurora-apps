@@ -1,5 +1,5 @@
 name: Alice Notify
-version: "0.1.0-ha1"
+version: "0.1.0-ha2"
 slug: alice_notify
 description: Original alice-notify client, private HA ingress and read-only inventory
 url: https://github.com/SelfHarmony/alice-notify
@@ -16,4 +16,5 @@ panel_admin: true
 panel_title: Alice Notify
 panel_icon: mdi:home-assistant
 options: {}
-schema: {}
+schema:
+  read_api_token: password?
