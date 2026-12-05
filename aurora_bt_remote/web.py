@@ -19,7 +19,7 @@ ASSETS = {
     "/panel.js": ("text/javascript; charset=utf-8", Path(__file__).with_name("panel.js")),
 }
 INGRESS_ACTIONS = {"register", "connect", "pair", "pair_selected", "reconnect", "recover_bond", "cancel_recovery",
-                   "confirm", "cancel", "stop", "key"}
+                   "confirm", "cancel", "stop", "key", "bluetooth"}
 CONTENT_SECURITY_POLICY = (
     "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; "
     "connect-src 'self'; base-uri 'none'; frame-ancestors 'self'; form-action 'none'"
@@ -150,6 +150,9 @@ class HTTP(BaseHTTPRequestHandler):
             return
         if action == "key" and set(data) != {"key"}:
             self.reject(HTTPStatus.BAD_REQUEST, "Для команды HID нужно только поле key")
+            return
+        if action == "bluetooth" and (set(data) != {"enabled"} or type(data["enabled"]) is not bool):
+            self.reject(HTTPStatus.BAD_REQUEST, "Нужно только логическое поле enabled")
             return
         if action in {"recover_bond", "cancel_recovery"} and data:
             self.reject(HTTPStatus.BAD_REQUEST, "Восстановление использует только выбранный в приложении ТВ")
