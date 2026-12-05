@@ -2,6 +2,7 @@
 import contextlib
 import hmac
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -87,9 +88,23 @@ def login_status():
 
 @app.middleware("http")
 async def guard(request: Request, call_next):
-    # HA Supervisor is the only allowed ingress peer. Never trust forwarded IPs.
+    # HA web UI is only reachable through the Supervisor. An independently
+    # configured bearer credential allows internal read-only API clients.
+    # No trust in forwarded headers or arbitrary private IP addresses.
     if not request.client or request.client.host != SUPERVISOR_IP:
-        return JSONResponse({"error": "ingress_only"}, status_code=403)
+        try:
+            token = json.loads((DATA / "options.json").read_text(encoding="utf-8")).get("read_api_token", "")
+        except (OSError, ValueError, AttributeError):
+            token = ""
+        path = request.url.path
+        allowed = request.method == "GET" and (
+            path in {"/health", "/status", "/households", "/devices", "/scenarios"}
+            or re.fullmatch(r"/scenarios/[A-Za-z0-9_-]{1,128}", path)
+        )
+        supplied = request.headers.get("authorization", "")
+        if not (allowed and isinstance(token, str) and len(token) >= 32
+                and hmac.compare_digest(supplied, "Bearer " + token)):
+            return JSONResponse({"error": "ingress_or_authenticated_read_only_api"}, status_code=403)
     # No Yandex mutations or other upstream functions are registered in this build.
     try:
         response = await call_next(request)
