@@ -1,4 +1,4 @@
-# Yandex Smart Home Manager 0.1.0
+# Yandex Smart Home Manager
 
 Отдельная интеграция Home Assistant для инвентаризации облачного умного дома Яндекса
 и ревизии связей сценариев. Все обращения к API умного дома выполняются методом GET.
@@ -157,3 +157,5 @@ GET /api/yandex_smart_home_manager/audit?confidence=high
 [Контракт источников и архитектура](../../docs/YANDEX_SMART_HOME_MANAGER_RESEARCH.md) ·
 [Отчёт о проверках](../../docs/YANDEX_SMART_HOME_MANAGER_VALIDATION.md) ·
 [История версий](CHANGELOG.md)
+
+[Опциональный локальный канал навигации на Pixel](../../docs/YANDEX_PIXEL_BRIDGE.md)

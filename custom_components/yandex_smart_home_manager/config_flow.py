@@ -4,10 +4,12 @@ import logging
 from collections.abc import Mapping
 from uuid import uuid4
 
-from homeassistant.config_entries import SOURCE_REAUTH, ConfigFlowResult
+from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry, ConfigFlowResult
+from homeassistant.core import callback
 from homeassistant.helpers.config_entry_oauth2_flow import AbstractOAuth2FlowHandler
 
 from .const import DOMAIN, OAUTH_SCOPE, SOURCE_OAUTH, SOURCE_STATION
+from .pixel_flow import PixelOptionsFlow
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -16,6 +18,12 @@ class ManagerConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
     """Offer the two independent inventory sources."""
 
     DOMAIN = DOMAIN
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> PixelOptionsFlow:
+        """Open the native Pixel pairing form."""
+        return PixelOptionsFlow()
 
     @property
     def logger(self) -> logging.Logger:

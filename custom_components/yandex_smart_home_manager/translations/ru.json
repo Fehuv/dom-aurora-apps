@@ -23,5 +23,43 @@
       "already_configured": "Чтение локального кеша уже настроено.",
       "authorization_rejected": "Пользователь не предоставил разрешение."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Локальный канал Pixel",
+        "menu_options": {
+          "pixel_pair": "Сопрячь Pixel",
+          "pixel_disable": "Отключить Pixel"
+        }
+      },
+      "pixel_pair": {
+        "title": "Сопряжение с Pixel",
+        "description": "Используйте доверенную локальную сеть. Новое сопряжение отзовёт доступ прежнего устройства.",
+        "data": {
+          "address": "Локальный IPv4 Home Assistant",
+          "port": "Порт TCP",
+          "fingerprint": "Открытый отпечаток Pixel"
+        }
+      },
+      "pixel_ticket": {
+        "title": "Проверьте канал на Pixel",
+        "description": "Скопируйте адрес и открытый отпечаток сертификата в Termux. Окно сопряжения открыто пять минут.\n\n`{ticket}`"
+      },
+      "pixel_disable": {
+        "title": "Отключить Pixel",
+        "description": "Отозвать сопряжение и закрыть TLS-слушатель."
+      }
+    },
+    "error": {
+      "invalid_lan_address": "Укажите локальный IPv4-адрес HA.",
+      "invalid_port": "Укажите TCP-порт от 1024 до 65535.",
+      "invalid_fingerprint": "Скопируйте 64 шестнадцатеричных символа, показанных на Pixel.",
+      "listener_unavailable": "Не удалось открыть слушатель на этом адресе и порту."
+    },
+    "abort": {
+      "pixel_local_admin_required": "Для сопряжения нужна локальная сессия администратора HA.",
+      "pixel_storage_failed": "Слушатель закрыт. Сохранить отзыв сопряжения не удалось."
+    }
   }
 }

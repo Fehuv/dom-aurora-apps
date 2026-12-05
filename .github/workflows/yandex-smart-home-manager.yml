@@ -5,6 +5,7 @@ on:
     paths:
       - 'custom_components/yandex_smart_home_manager/**'
       - 'tests/yandex_smart_home_manager/**'
+      - 'tools/yshm_pixel.py'
       - '.github/workflows/yandex-smart-home-manager.yml'
   workflow_dispatch:
 
@@ -29,7 +30,7 @@ jobs:
           node-version: '24'
       - run: pip install -r tests/yandex_smart_home_manager/requirements.txt
       - run: python -m playwright install --with-deps chromium
-      - run: ruff check custom_components/yandex_smart_home_manager tests/yandex_smart_home_manager
-      - run: ruff format --check custom_components/yandex_smart_home_manager tests/yandex_smart_home_manager
+      - run: ruff check custom_components/yandex_smart_home_manager tests/yandex_smart_home_manager tools/yshm_pixel.py
+      - run: ruff format --check custom_components/yandex_smart_home_manager tests/yandex_smart_home_manager tools/yshm_pixel.py
       - run: node --check custom_components/yandex_smart_home_manager/frontend/panel.js
       - run: python -m pytest -p pytest_asyncio.plugin -q tests/yandex_smart_home_manager

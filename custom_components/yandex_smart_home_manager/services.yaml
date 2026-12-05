@@ -180,3 +180,25 @@ refresh_inventory:
       name: Источник
       description: Ограничить запрос выбранным источником.
       selector: {"select": {"options": ["station_cache", "official_api"]}}
+
+pixel_status:
+  name: Состояние канала Pixel
+  description: Проверяет сопряжение, локальный сеанс и подтверждённый экран.
+pixel_navigate:
+  name: Навигация в Яндексе на Pixel
+  description: Открывает один разрешённый экран в явно запущенном локальном сеансе.
+  fields:
+    operation:
+      name: Экран
+      description: Переход возможен только из ожидаемого экрана. Результат подтверждается повторным чтением.
+      required: true
+      selector:
+        select:
+          options:
+            - open_scenarios
+            - open_device_settings
+            - open_device_location
+            - open_scenario_editor
+pixel_stop:
+  name: Остановить сеанс Pixel
+  description: Завершает текущий сеанс и отзывает ожидающие операции. Уже отправленное нажатие не отменяется.
