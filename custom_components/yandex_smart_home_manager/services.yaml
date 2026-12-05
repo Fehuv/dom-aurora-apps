@@ -1,0 +1,182 @@
+inventory_summary:
+  name: Сводка инвентаризации
+  description: Количество объектов, свежесть, возможности источников и коллекции модели.
+  fields:
+    collection:
+      name: Коллекция
+      description: Постраничный вывод указанной коллекции.
+      selector: {"select": {"options": ["accounts", "households", "rooms", "groups", "providers", "hubs"]}}
+    account_id:
+      name: Аккаунт
+      description: Псевдоним аккаунта из коллекции accounts.
+      selector: {"text": {}}
+    revision:
+      name: Ревизия снимка
+      description: Ревизия предыдущей страницы для согласованного чтения.
+      selector: {"text": {}}
+    offset:
+      name: Смещение
+      description: Число пропускаемых записей. По умолчанию 0.
+      selector: {"number": {"min": 0, "max": 100000, "mode": "box"}}
+    limit:
+      name: Размер страницы
+      description: От 1 до 200. По умолчанию 50.
+      selector: {"number": {"min": 1, "max": 200, "mode": "box"}}
+list_devices:
+  name: Список устройств
+  description: Страница устройств из последнего снимка.
+  fields:
+    search:
+      name: Поиск
+      description: Часть имени, ID, модели или кода.
+      selector: {"text": {}}
+    source:
+      name: Источник
+      description: Ограничить запрос выбранным источником.
+      selector: {"select": {"options": ["station_cache", "official_api"]}}
+    availability:
+      name: Статус
+      description: Нормализованная доступность устройства.
+      selector: {"select": {"options": ["online", "offline", "unknown", "no_data"]}}
+    kind:
+      name: Вид устройства
+      description: Тип связи, подтверждённый источником.
+      selector: {"select": {"options": ["physical", "virtual", "child_channel", "unknown"]}}
+    provider_id:
+      name: Провайдер
+      description: Нормализованный ID провайдера.
+      selector: {"text": {}}
+    account_id:
+      name: Аккаунт
+      description: Псевдоним аккаунта из коллекции accounts.
+      selector: {"text": {}}
+    household_id:
+      name: Дом
+      description: Нормализованный ID дома.
+      selector: {"text": {}}
+    room_id:
+      name: Комната
+      description: Нормализованный ID комнаты.
+      selector: {"text": {}}
+    revision:
+      name: Ревизия снимка
+      description: Ревизия предыдущей страницы для согласованного чтения.
+      selector: {"text": {}}
+    offset:
+      name: Смещение
+      description: Число пропускаемых записей. По умолчанию 0.
+      selector: {"number": {"min": 0, "max": 100000, "mode": "box"}}
+    limit:
+      name: Размер страницы
+      description: От 1 до 200. По умолчанию 50.
+      selector: {"number": {"min": 1, "max": 200, "mode": "box"}}
+get_device:
+  name: Карточка устройства
+  description: Происхождение, связи и сопоставление указанного устройства.
+  fields:
+    id:
+      name: Стабильный ID
+      description: ID записи из списка менеджера.
+      required: true
+      selector: {"text": {}}
+    revision:
+      name: Ревизия снимка
+      description: Ревизия предыдущей страницы для согласованного чтения.
+      selector: {"text": {}}
+list_scenarios:
+  name: Список сценариев
+  description: Страница сценариев и полнота их зависимостей.
+  fields:
+    search:
+      name: Поиск
+      description: Часть имени, ID, модели или кода.
+      selector: {"text": {}}
+    source:
+      name: Источник
+      description: Ограничить запрос выбранным источником.
+      selector: {"select": {"options": ["station_cache", "official_api"]}}
+    coverage:
+      name: Полнота
+      description: Уровень детализации сценария.
+      selector: {"select": {"options": ["summary_only", "triggers_only", "partial_dependencies", "dependencies_available"]}}
+    scenario_type:
+      name: Вид сценария
+      description: Обычные или подтверждённые служебные сценарии Station.
+      selector: {"select": {"options": ["regular", "station_service"]}}
+    detail:
+      name: Детализация
+      description: Полный ответ содержит зависимости, до 20 сценариев на страницу.
+      selector: {"select": {"options": ["summary", "full"]}}
+    account_id:
+      name: Аккаунт
+      description: Псевдоним аккаунта из коллекции accounts.
+      selector: {"text": {}}
+    revision:
+      name: Ревизия снимка
+      description: Ревизия предыдущей страницы для согласованного чтения.
+      selector: {"text": {}}
+    offset:
+      name: Смещение
+      description: Число пропускаемых записей. По умолчанию 0.
+      selector: {"number": {"min": 0, "max": 100000, "mode": "box"}}
+    limit:
+      name: Размер страницы
+      description: От 1 до 200. По умолчанию 50.
+      selector: {"number": {"min": 1, "max": 200, "mode": "box"}}
+get_scenario:
+  name: Карточка сценария
+  description: Известные триггеры, условия, действия и ссылки.
+  fields:
+    id:
+      name: Стабильный ID
+      description: ID записи из списка менеджера.
+      required: true
+      selector: {"text": {}}
+    revision:
+      name: Ревизия снимка
+      description: Ревизия предыдущей страницы для согласованного чтения.
+      selector: {"text": {}}
+audit:
+  name: Результаты ревизии
+  description: Страница находок с доказательствами и объяснением уверенности.
+  fields:
+    search:
+      name: Поиск
+      description: Часть имени, ID, модели или кода.
+      selector: {"text": {}}
+    source:
+      name: Источник
+      description: Ограничить запрос выбранным источником.
+      selector: {"select": {"options": ["station_cache", "official_api"]}}
+    confidence:
+      name: Уверенность
+      description: Степень уверенности находки.
+      selector: {"select": {"options": ["high", "medium", "low"]}}
+    code:
+      name: Код
+      description: Машиночитаемый код находки из выдачи Audit.
+      selector: {"text": {}}
+    account_id:
+      name: Аккаунт
+      description: Псевдоним аккаунта из коллекции accounts.
+      selector: {"text": {}}
+    revision:
+      name: Ревизия снимка
+      description: Ревизия предыдущей страницы для согласованного чтения.
+      selector: {"text": {}}
+    offset:
+      name: Смещение
+      description: Число пропускаемых записей. По умолчанию 0.
+      selector: {"number": {"min": 0, "max": 100000, "mode": "box"}}
+    limit:
+      name: Размер страницы
+      description: От 1 до 200. По умолчанию 50.
+      selector: {"number": {"min": 1, "max": 200, "mode": "box"}}
+refresh_inventory:
+  name: Обновление инвентаризации
+  description: Прочитать источники и обновить локальный снимок.
+  fields:
+    source:
+      name: Источник
+      description: Ограничить запрос выбранным источником.
+      selector: {"select": {"options": ["station_cache", "official_api"]}}

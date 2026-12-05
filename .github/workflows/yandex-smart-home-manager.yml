@@ -1,0 +1,35 @@
+name: Yandex Smart Home Manager
+
+on:
+  pull_request:
+    paths:
+      - 'custom_components/yandex_smart_home_manager/**'
+      - 'tests/yandex_smart_home_manager/**'
+      - '.github/workflows/yandex-smart-home-manager.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: tests/yandex_smart_home_manager/requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: pip install -r tests/yandex_smart_home_manager/requirements.txt
+      - run: python -m playwright install --with-deps chromium
+      - run: ruff check custom_components/yandex_smart_home_manager tests/yandex_smart_home_manager
+      - run: ruff format --check custom_components/yandex_smart_home_manager tests/yandex_smart_home_manager
+      - run: node --check custom_components/yandex_smart_home_manager/frontend/panel.js
+      - run: python -m pytest -p pytest_asyncio.plugin -q tests/yandex_smart_home_manager
