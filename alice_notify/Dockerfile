@@ -12,7 +12,8 @@ WORKDIR /opt/alice-notify
 RUN pip install --no-cache-dir -e '.[api]' 'qrcode[pil]' \
     && test ! -e .env && ln -s /data/.env .env
 COPY ingress.py /opt/ha_ingress.py
-RUN python -m py_compile /opt/ha_ingress.py \
+COPY scenario_plans.py test_scenario_plans.py /opt/
+RUN cd /opt && python -m unittest -v test_scenario_plans && python -m py_compile /opt/ha_ingress.py /opt/scenario_plans.py \
     && python -c "from alice_notify.api.app import app; from alice_notify.quasar import QuasarClient"
 ENV SESSION_CACHE_PATH=/data/.session.json \
     PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
