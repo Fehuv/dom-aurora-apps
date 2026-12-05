@@ -17,9 +17,25 @@ from .pixel_bridge import (
     PixelBridge,
     lan_ipv4,
 )
+from .pixel_editor import (
+    EDIT_FIELDS,
+    IDENTITY,
+    NAVIGATION_FIELDS,
+    PLAN_ID,
+    matches,
+    validate_fields,
+)
 
 PIXEL_BRIDGE: HassKey[PixelBridge] = HassKey(f"{DOMAIN}_pixel")
-PIXEL_SERVICES = ("pixel_status", "pixel_navigate", "pixel_stop")
+PIXEL_SERVICES = (
+    "pixel_status",
+    "pixel_navigate",
+    "pixel_stop",
+    "pixel_open",
+    "pixel_inspect",
+    "pixel_preview",
+    "pixel_execute",
+)
 
 
 class PixelOptionsFlow(OptionsFlow):
@@ -123,21 +139,52 @@ def register_pixel_services(hass: HomeAssistant) -> None:
             bridge.stop("ha_stopped")
             return bridge.status()
         try:
-            return await bridge.navigate(call.data["operation"])
-        except BridgeFailure as error:
+            data = dict(call.data)
+            if call.service == "pixel_navigate":
+                return await bridge.navigate(data["operation"])
+            if call.service == "pixel_inspect":
+                validate_fields(data, IDENTITY)
+                return await bridge.inspect(data)
+            if call.service == "pixel_execute":
+                if not matches(PLAN_ID, data["plan_id"]):
+                    raise vol.Invalid("invalid_plan_id")
+                return await bridge.execute(
+                    call.context.user_id, data["plan_id"], data["confirm"]
+                )
+            operation = data.pop("operation")
+            if call.service == "pixel_open":
+                validate_fields(data, NAVIGATION_FIELDS[operation])
+                return await bridge.open(operation, data)
+            validate_fields(data, IDENTITY | EDIT_FIELDS[operation])
+            return await bridge.preview(call.context.user_id, operation, data)
+        except (BridgeFailure, vol.Invalid) as error:
             raise ServiceValidationError(str(error)) from None
 
+    fields = {vol.Required(key): str for key in IDENTITY}
+    schemas = {
+        "pixel_navigate": {vol.Required("operation"): vol.In(tuple(TRANSITIONS))},
+        "pixel_open": {
+            vol.Required("operation"): vol.In(tuple(NAVIGATION_FIELDS)),
+            **{vol.Optional(key): str for key in ("id", "house_id", "name")},
+        },
+        "pixel_inspect": fields,
+        "pixel_preview": {
+            vol.Required("operation"): vol.In(tuple(EDIT_FIELDS)),
+            **fields,
+            **{
+                vol.Optional(key): str
+                for key in ("target_house_id", "target_room_id", "name")
+            },
+            vol.Optional("enabled"): bool,
+        },
+        "pixel_execute": {vol.Required("plan_id"): str, vol.Required("confirm"): bool},
+    }
     for service in PIXEL_SERVICES:
-        schema = (
-            {vol.Required("operation"): vol.In(tuple(TRANSITIONS))}
-            if service == "pixel_navigate"
-            else {}
-        )
         async_register_admin_service(
             hass,
             DOMAIN,
             service,
             handle,
-            schema=vol.Schema(schema),
+            schema=vol.Schema(schemas.get(service, {})),
             supports_response=SupportsResponse.ONLY,
         )

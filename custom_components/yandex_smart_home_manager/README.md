@@ -158,4 +158,4 @@ GET /api/yandex_smart_home_manager/audit?confidence=high
 [Отчёт о проверках](../../docs/YANDEX_SMART_HOME_MANAGER_VALIDATION.md) ·
 [История версий](CHANGELOG.md)
 
-[Опциональный локальный канал навигации на Pixel](../../docs/YANDEX_PIXEL_BRIDGE.md)
+[Навигация по Яндексу на Pixel и обновление существующего сопряжения](../../docs/YANDEX_PIXEL_BRIDGE.md)
