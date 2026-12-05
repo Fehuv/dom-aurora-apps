@@ -26,7 +26,7 @@ from homeassistant.components.http.config import async_get_and_load_store
 from homeassistant.config_entries import SOURCE_USER, ConfigEntry, ConfigEntryState
 from homeassistant.const import __version__
 from homeassistant.core import Context, HomeAssistant
-from homeassistant.exceptions import Unauthorized
+from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from homeassistant.helpers import area_registry, device_registry, entity_registry
 from homeassistant.setup import async_setup_component
 
@@ -257,6 +257,10 @@ async def test_real_config_flow_http_websocket_services_and_unload(ha, cloud_fix
             "pixel_status",
             "pixel_navigate",
             "pixel_stop",
+            "pixel_open",
+            "pixel_inspect",
+            "pixel_preview",
+            "pixel_execute",
         }
         assert services["inventory_summary"]["response"]["optional"] is False
         limit_selector = services["list_devices"]["fields"]["limit"]["selector"][
@@ -594,7 +598,8 @@ async def test_pixel_pairing_and_verified_navigation_over_tls(ha, monkeypatch, c
     from hashlib import sha256
     from ipaddress import IPv4Network
 
-    from test_pixel_executor import HOME, SCENARIOS, ui
+    from test_pixel_editor import IDENTITY, parse, scenario_screen, scenarios_page
+    from test_pixel_executor import HOME, ui
 
     from custom_components.yandex_smart_home_manager import pixel_bridge
     from custom_components.yandex_smart_home_manager.pixel_flow import PIXEL_BRIDGE
@@ -664,14 +669,14 @@ async def test_pixel_pairing_and_verified_navigation_over_tls(ha, monkeypatch, c
     with pytest.raises(pixel.Failure, match="pairing_rejected"):
         await asyncio.to_thread(channel.request, "pair")
 
-    async def service(name, data=None):
+    async def service(name, data=None, user=admin):
         return await core.services.async_call(
             DOMAIN,
             name,
             data or {},
             blocking=True,
             return_response=True,
-            context=Context(user_id=admin.id),
+            context=Context(user_id=user.id),
         )
 
     assert (await service("pixel_status"))["active"] is False
@@ -685,10 +690,21 @@ async def test_pixel_pairing_and_verified_navigation_over_tls(ha, monkeypatch, c
 
         def screen(self, timeout=12):
             assert self.opened and timeout > 0
-            return pixel.parse_ui(ui(SCENARIOS if self.taps else HOME))
+            if self.taps == 1:
+                return parse(scenarios_page()[0])
+            if self.taps == 2:
+                return scenario_screen(applied=True)
+            if self.taps == 3:
+                return scenario_screen()
+            if self.taps == 4:
+                return scenario_screen(draft_enabled=False)
+            if self.taps == 5:
+                return scenario_screen(applied=True, enabled=False)
+            return pixel.parse_ui(ui(HOME))
 
         def tap(self, target, expires):
-            assert target == (120, 170) and pixel.now_boot() < expires
+            assert target == (120, (170, 420, 370, 420, 520)[self.taps])
+            assert pixel.now_boot() < expires
             self.taps += 1
 
     phone = SyntheticPhone()
@@ -707,6 +723,50 @@ async def test_pixel_pairing_and_verified_navigation_over_tls(ha, monkeypatch, c
         "result"
     ] == "already_verified"
     assert phone.taps == 1
+    assert (
+        await service(
+            "pixel_open",
+            {
+                "operation": "open_scenario",
+                **IDENTITY,
+                "name": "Test Scenario",
+            },
+        )
+    )["result"] == "verified"
+    assert (
+        await service(
+            "pixel_open",
+            {
+                "operation": "open_scenario_editor",
+                **IDENTITY,
+            },
+        )
+    )["result"] == "verified"
+    inspected = await service("pixel_inspect", IDENTITY)
+    assert inspected["data"]["object"]["name"] == "Test Scenario"
+    request = {"operation": "set_scenario_enabled", **IDENTITY, "enabled": False}
+    preview = await service("pixel_preview", request)
+    assert preview["result"] == "write_form_unverified"
+    assert "plan_id" not in preview
+    assert phone.taps == 3
+
+    monkeypatch.setattr(pixel, "VERIFIED_WRITE_FORMS", {"set_scenario_enabled"})
+    preview = await service("pixel_preview", request)
+    assert preview["result"] == "approval_required"
+    assert preview["diff"] == {"enabled": {"before": True, "after": False}}
+    approval = {"plan_id": preview["plan_id"], "confirm": True}
+    with pytest.raises(ServiceValidationError, match="confirmation_required"):
+        await service("pixel_execute", {**approval, "confirm": False})
+    other_admin, _ = await authorization(core, GROUP_ID_ADMIN)
+    with pytest.raises(ServiceValidationError, match="plan_unavailable"):
+        await service("pixel_execute", approval, user=other_admin)
+    result = await service("pixel_execute", approval)
+    assert result["result"] == "verified"
+    assert result["data"]["object"] == preview["after"]
+    with pytest.raises(ServiceValidationError, match="plan_unavailable"):
+        await service("pixel_execute", approval)
+    assert phone.taps == 5
+    assert "data" not in (await service("pixel_status"))["last"]
     await service("pixel_stop")
     with pytest.raises(pixel.Failure, match="session_inactive"):
         await asyncio.wait_for(runner, 6)
@@ -737,6 +797,8 @@ async def test_pixel_drops_stale_or_replayed_jobs(ha, monkeypatch):
     await install_station_reader(core)
     bridge = core.data[PIXEL_BRIDGE]
     assert "session" in bridge._start("home")
+    with pytest.raises(BridgeFailure, match="pixel_executor_upgrade_required"):
+        await bridge.open("go_home", {})
     session = bridge.session
     pending = asyncio.create_task(bridge.navigate("open_scenarios"))
     await asyncio.sleep(0)
@@ -776,3 +838,61 @@ async def test_pixel_drops_stale_or_replayed_jobs(ha, monkeypatch):
             return_response=True,
             context=Context(user_id=admin.id),
         )
+
+
+@pytest.mark.asyncio
+async def test_pixel_editor_revokes_plan_and_reports_an_ambiguous_save(ha):
+    """Late or repeated save claims cannot produce a second write."""
+    from time import monotonic
+
+    from test_pixel_editor import DEVICE, HOUSE
+
+    from custom_components.yandex_smart_home_manager.pixel_bridge import (
+        BridgeFailure,
+        Plan,
+    )
+    from custom_components.yandex_smart_home_manager.pixel_flow import PIXEL_BRIDGE
+
+    core, _ = ha
+    await install_station_reader(core)
+    bridge = core.data[PIXEL_BRIDGE]
+    bridge._start("home", editor=True)
+    session = bridge.session
+    session.screen = "scenario_editor"
+    arguments = {
+        "before": {
+            "id": DEVICE,
+            "house_id": HOUSE,
+            "house": "Test House",
+            "name": "Test",
+            "enabled": True,
+        },
+        "changes": {"enabled": False},
+        "revision": "0" * 64,
+    }
+    plan_id = "1" * 32
+    bridge.plan = Plan(
+        plan_id, "owner", session.id, monotonic() - 1, "set_scenario_enabled", arguments
+    )
+    with pytest.raises(BridgeFailure, match="plan_unavailable"):
+        await bridge.execute("owner", plan_id, True)
+    bridge.plan = Plan(
+        plan_id,
+        "owner",
+        session.id,
+        monotonic() + 60,
+        "set_scenario_enabled",
+        arguments,
+    )
+    pending = asyncio.create_task(bridge.execute("owner", plan_id, True))
+    await asyncio.sleep(0)
+    job = bridge._poll(session, "scenario_editor")
+    assert bridge._claim(job["job"], "scenario_editor", "enabled")["ok"]
+    assert bridge._claim(job["job"], "scenario_editor", "save")["ok"]
+    assert bridge._claim(job["job"], "scenario_editor", "save") == {
+        "error": "claim_rejected"
+    }
+    assert (await pending)["result"] == "save_unverified"
+    assert not bridge.status()["active"]
+    with pytest.raises(BridgeFailure, match="plan_unavailable"):
+        await bridge.execute("owner", plan_id, True)

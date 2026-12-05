@@ -19,6 +19,7 @@ from hmac import compare_digest
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from unicodedata import category
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
@@ -67,22 +68,54 @@ MODAL_CLASSES = {
 KEY = re.compile(r"[a-zA-Z0-9_-]{43}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
 JOB_ID = re.compile(r"[a-f0-9]{32}")
+OBJECT_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+RENAME = re.compile(r"[A-Za-z0-9]+(?:[ -][A-Za-z0-9]+)*")
 BOUNDS = re.compile(r"\[(\d{1,5}),(\d{1,5})\]\[(\d{1,5}),(\d{1,5})\]")
+DETAILS = {
+    "device": "Об устройстве",
+    "device_settings": "Настройки устройства",
+    "device_location": "Дома и комнаты",
+    "scenario": "Сценарий",
+    "scenario_editor": "Редактирование сценария",
+}
+SELECTIONS = {
+    "select_house": ("houses", "Дом", "Выбрать дом", "home"),
+    "open_device": ("home", "Устройство", "Открыть устройство", "device"),
+    "open_scenario": ("scenarios", "Сценарий", "Открыть сценарий", "scenario"),
+}
+EDITS = {
+    "move_device": ("device_location", "device", ("destination", "save")),
+    "set_scenario_enabled": ("scenario_editor", "scenario", ("enabled", "save")),
+    "rename_scenario": ("scenario_editor", "scenario", ("focus", "name", "save")),
+}
+EDITOR_LINKS = {
+    "open_device_settings": ("device", "Настройки устройства", "device_settings"),
+    "open_device_location": ("device_settings", "Дома и комнаты", "device_location"),
+    "open_scenario_editor": ("scenario", "Редактировать сценарий", "scenario_editor"),
+}
+# Only profiles verified on the live Yandex forms belong here. The candidate
+# contract below is covered by fixtures and cannot authorize a production write.
+VERIFIED_WRITE_FORMS: frozenset[str] = frozenset()
 
 # Only fixed shell fragments run under su. A visible, unlocked Chrome window
 # is required both when dumping the UI and immediately before the input event.
 WINDOW_CHECK = r"""
-power=$(/system/bin/dumpsys power) || exit 20
-printf '%s\n' "$power" | /system/bin/grep -Eq '^[[:space:]]*mWakefulness=Awake[[:space:]]*$' || exit 20
-policy=$(/system/bin/dumpsys window policy) || exit 20
-printf '%s\n' "$policy" | /system/bin/grep -Eq '^[[:space:]]*(showing|mShowingLockscreen)=false[[:space:]]*$' || exit 20
-if printf '%s\n' "$policy" | /system/bin/grep -Eq '^[[:space:]]*(showing|mShowingLockscreen|inputRestricted)=true[[:space:]]*$'; then
+set -o pipefail || exit 20
+nl='
+'
+power=$(/system/bin/dumpsys power | /system/bin/grep -E '^[[:space:]]*mWakefulness=') || exit 20
+case "$power" in *"$nl"*) exit 20 ;; esac
+printf '%s\n' "$power" | /system/bin/grep -Ex '[[:blank:]]*mWakefulness=(Awake|1)[[:blank:]]*' >/dev/null || exit 20
+policy=$(/system/bin/dumpsys window policy | /system/bin/grep -E '^[[:space:]]*(showing|mShowingLockscreen|inputRestricted)=') || exit 20
+printf '%s\n' "$policy" | /system/bin/grep -Ex '[[:blank:]]*(showing|mShowingLockscreen)=false[[:blank:]]*' >/dev/null || exit 20
+if printf '%s\n' "$policy" | /system/bin/grep -Evx '[[:blank:]]*(showing|mShowingLockscreen|inputRestricted)=false[[:blank:]]*' >/dev/null; then
+    exit 20
+elif [ "$?" -ne 1 ]; then
     exit 20
 fi
-focus=$(/system/bin/dumpsys window | /system/bin/grep -E 'mCurrentFocus=Window\{') || exit 21
-if printf '%s\n' "$focus" | /system/bin/grep -Evq 'mCurrentFocus=Window\{[^}]* u[0-9]+ com\.android\.chrome/'; then
-    exit 21
-fi
+focus=$(/system/bin/dumpsys window | /system/bin/grep -E 'mCurrentFocus=') || exit 21
+case "$focus" in *"$nl"*) exit 21 ;; esac
+printf '%s\n' "$focus" | /system/bin/grep -E 'mCurrentFocus=Window\{[^}]* u[0-9]+ com\.android\.chrome/' >/dev/null || exit 21
 """
 DUMP_UI = (
     WINDOW_CHECK
@@ -147,6 +180,16 @@ def labels(node: ElementTree.Element) -> set[str]:
     } - {""}
 
 
+def visible_value(value: str) -> str:
+    if (
+        not value
+        or len(value.encode()) > 96
+        or any(category(c)[0] == "C" for c in value)
+    ):
+        raise Failure("unsupported_markup")
+    return value
+
+
 @dataclass
 class Screen:
     """Local ephemeral semantic snapshot."""
@@ -178,6 +221,12 @@ class Screen:
             or labels(action) - set(expected)
         ):
             raise Failure("ambiguous_control")
+        return self.point(action, label)
+
+    @staticmethod
+    def point(
+        action: ElementTree.Element, label: ElementTree.Element
+    ) -> tuple[int, int]:
         match = BOUNDS.fullmatch(action.get("bounds", ""))
         marker = BOUNDS.fullmatch(label.get("bounds", ""))
         if not match or not marker:
@@ -192,6 +241,143 @@ class Screen:
         ):
             raise Failure("ambiguous_control")
         return (a + c) // 2, (b + d) // 2
+
+    def web(self) -> ElementTree.Element:
+        return only(n for n in self.nodes if n.get("class") == "android.webkit.WebView")
+
+    def section(self, name: str) -> ElementTree.Element:
+        return only(sections(self.web(), name))
+
+    def click_point(self, control: ElementTree.Element) -> tuple[int, int]:
+        x, y = self.point(control, control)
+        for node in self.nodes:
+            if node is control or node.get("clickable") != "true":
+                continue
+            bounds = BOUNDS.fullmatch(node.get("bounds", ""))
+            if bounds:
+                left, top, right, bottom = map(int, bounds.groups())
+                if left <= x < right and top <= y < bottom:
+                    raise Failure("ambiguous_control")
+        return x, y
+
+
+def only(nodes):
+    matches = list(nodes)
+    if len(matches) != 1:
+        raise Failure("unsupported_markup")
+    return matches[0]
+
+
+def sections(parent: ElementTree.Element, name: str):
+    return (
+        node
+        for node in parent.iter("node")
+        if node is not parent
+        and node.get("class") == "android.view.View"
+        and node.get("content-desc") == name
+        and node.get("clickable") == "false"
+    )
+
+
+def field(parent: ElementTree.Element, name: str, *, identifier=False) -> str:
+    prefix = f"{name}: "
+    node = only(
+        n
+        for n in parent
+        if n.get("class") == "android.widget.TextView"
+        and n.get("clickable") == "false"
+        and n.get("text", "").startswith(prefix)
+    )
+    value = visible_value(node.get("text")[len(prefix) :])
+    if identifier and not OBJECT_ID.fullmatch(value):
+        raise Failure("unsupported_markup")
+    return value
+
+
+def control(parent: ElementTree.Element, name: str, role="android.widget.Button"):
+    node = only(
+        n
+        for n in parent
+        if (
+            n.get("content-desc") == name
+            if role == "android.widget.EditText"
+            else labels(n) == {name}
+        )
+    )
+    if (
+        node.get("class") != role
+        or node.get("clickable") != "true"
+        or node.get("enabled") != "true"
+        or any(
+            n is not node and n.get("clickable") == "true" for n in node.iter("node")
+        )
+    ):
+        raise Failure("ambiguous_control")
+    return node
+
+
+def location(parent: ElementTree.Element) -> dict:
+    return {
+        "house_id": field(parent, "ID дома", identifier=True),
+        "house": field(parent, "Дом"),
+        "room_id": field(parent, "ID комнаты", identifier=True),
+        "room": field(parent, "Комната"),
+    }
+
+
+def identity(parent: ElementTree.Element, kind: str) -> dict:
+    return {
+        "id": field(parent, f"ID {kind}", identifier=True),
+        "name": field(parent, "Название"),
+        "house_id": field(parent, "ID дома", identifier=True),
+        "house": field(parent, "Дом"),
+    }
+
+
+def device_state(screen: Screen) -> dict:
+    parent = screen.section(DETAILS[screen.name])
+    return {
+        **identity(parent, "устройства"),
+        "room_id": field(parent, "ID комнаты", identifier=True),
+        "room": field(parent, "Комната"),
+    }
+
+
+def scenario_state(screen: Screen) -> dict:
+    parent = screen.section(DETAILS[screen.name])
+    status = field(parent, "Состояние")
+    if status not in {"Включён", "Выключен"}:
+        raise Failure("unsupported_markup")
+    return {**identity(parent, "сценария"), "enabled": status == "Включён"}
+
+
+def destination(screen: Screen, house_id: str, room_id: str) -> ElementTree.Element:
+    parent = screen.section(DETAILS["device_location"])
+    return only(
+        row
+        for row in sections(parent, "Доступное размещение")
+        if location(row)["house_id"] == house_id and location(row)["room_id"] == room_id
+    )
+
+
+def projection(screen: Screen, arguments: dict) -> dict:
+    if screen.name not in DETAILS:
+        raise Failure("unexpected_screen")
+    device = screen.name.startswith("device")
+    state = device_state(screen) if device else scenario_state(screen)
+    if state["id"] != arguments["id"] or state["house_id"] != arguments["house_id"]:
+        raise Failure("identity_mismatch")
+    observed = {"object": state, "revision": screen.fingerprint.hex()}
+    if "edit" in arguments:
+        observed["write_ready"] = arguments["edit"] in VERIFIED_WRITE_FORMS
+    if "target" in arguments:
+        if screen.name != "device_location":
+            raise Failure("unexpected_screen")
+        target = arguments["target"]
+        observed["destination"] = location(
+            destination(screen, target["house_id"], target["room_id"])
+        )
+    return observed
 
 
 def parse_ui(payload: str) -> Screen:
@@ -246,6 +432,12 @@ def parse_ui(payload: str) -> Screen:
         & found
     ):
         name = "device"
+    elif "Выбор дома" in found and any(
+        node.get("content-desc") == "Выбор дома"
+        and node.get("class") == "android.view.View"
+        for node in nodes
+    ):
+        name = "houses"
     elif "Сценарии" in found and (
         bool({"Создать сценарий", "Добавить сценарий"} & found)
         or any(
@@ -254,7 +446,13 @@ def parse_ui(payload: str) -> Screen:
         )
     ):
         name = "scenarios"
-    elif {"Устройства", "Сценарии"} <= found:
+    elif {"Устройства", "Сценарии"} <= found or {
+        "Мой дом",
+        "Избранное",
+        "Сценарии",
+        "Каталог",
+        "Обзор",
+    } <= found:
         name = "home"
     else:
         raise Failure("unexpected_screen")
@@ -320,12 +518,30 @@ class Phone:
             or not (0 <= x < 10000 and 0 <= y < 10000)
         ):
             raise Failure("ambiguous_control")
+        self._input(f"tap {x:d} {y:d}", expires)
+
+    def replace_focused_name(self, value: str, expires: float) -> None:
+        # AOSP input text has limited KeyCharacterMap coverage. This grammar
+        # uses only portable keys and cannot encode shell or Android escapes.
+        if not RENAME.fullmatch(value) or len(value) > 48:
+            raise Failure("unsupported_name_input")
+        self._input(
+            "keycombination 113 29 || exit 24\n"
+            + WINDOW_CHECK
+            + FRESH_CLAIM
+            + f'[ "$now" -lt {int(expires * 100):d} ] || exit 23\n'
+            + "/system/bin/input text "
+            + value.replace(" ", "%s"),
+            expires,
+        )
+
+    def _input(self, command: str, expires: float) -> None:
         remaining = expires - now_boot()
         max_tick = int(expires * 100)
         self._root(
             WINDOW_CHECK
             + FRESH_CLAIM
-            + f'[ "$now" -lt {max_tick:d} ] || exit 23\n/system/bin/input tap {x:d} {y:d}',
+            + f'[ "$now" -lt {max_tick:d} ] || exit 23\n/system/bin/input {command}',
             remaining,
         )
 
@@ -356,7 +572,9 @@ class PinnedChannel:
             raise Failure("local_error")
         raw = (
             json.dumps(
-                {"action": action, "key": self._key, **fields}, separators=(",", ":")
+                {"action": action, "key": self._key, **fields},
+                separators=(",", ":"),
+                ensure_ascii=False,
             ).encode()
             + b"\n"
         )
@@ -480,6 +698,216 @@ def navigate(
         raise
 
 
+def navigation_target(screen: Screen, operation: str, arguments: dict):
+    if operation == "go_home":
+        return control(screen.web(), "Мой дом")
+    if operation == "open_houses":
+        return control(screen.section("Текущий дом"), "Выбрать дом")
+    if operation in EDITOR_LINKS:
+        source, label, _ = EDITOR_LINKS[operation]
+        if screen.name != source:
+            raise Failure("unexpected_screen")
+        verify_navigation(screen, operation, arguments)
+        return control(screen.section(DETAILS[source]), label)
+    source, section, label, _ = SELECTIONS[operation]
+    if screen.name != source:
+        raise Failure("unexpected_screen")
+    rows = sections(screen.web(), section)
+    if operation == "select_house":
+        row = only(row for row in rows if field(row, "Дом") == arguments["name"])
+        if field(row, "ID дома", identifier=True) != arguments["house_id"]:
+            raise Failure("identity_mismatch")
+    else:
+        current = screen.section("Текущий дом")
+        if field(current, "ID дома", identifier=True) != arguments["house_id"]:
+            raise Failure("identity_mismatch")
+        kind = "устройства" if operation == "open_device" else "сценария"
+        row = only(row for row in rows if field(row, "Название") == arguments["name"])
+        candidate = identity(row, kind)
+        if any(
+            candidate[key] != arguments[key] for key in ("id", "house_id")
+        ) or candidate["house"] != field(current, "Дом"):
+            raise Failure("identity_mismatch")
+    return control(row, label)
+
+
+def verify_navigation(screen: Screen, operation: str, arguments: dict) -> None:
+    if operation == "select_house":
+        house = screen.section("Текущий дом")
+        if (
+            field(house, "Дом") != arguments["name"]
+            or field(house, "ID дома", identifier=True) != arguments["house_id"]
+        ):
+            raise Failure("identity_mismatch")
+    elif operation in SELECTIONS or operation in EDITOR_LINKS:
+        kind = "устройства" if screen.name.startswith("device") else "сценария"
+        result = identity(screen.section(DETAILS[screen.name]), kind)
+        if any(
+            result[key] != arguments[key]
+            for key in ("id", "name", "house_id")
+            if key in arguments
+        ):
+            raise Failure("identity_mismatch")
+
+
+def draft(screen: Screen, operation: str) -> dict:
+    form = screen.section(DETAILS[screen.name])
+    if operation == "move_device":
+        return location(only(sections(form, "Выбранное размещение")))
+    name = control(form, "Название сценария", "android.widget.EditText")
+    enabled = control(form, "Сценарий включён", "android.widget.Switch")
+    if enabled.get("checked") not in {"true", "false"}:
+        raise Failure("unsupported_markup")
+    return {
+        "name": visible_value(name.get("text", "")),
+        "enabled": enabled.get("checked") == "true",
+    }
+
+
+def scenario_name_control(form: ElementTree.Element) -> ElementTree.Element:
+    return control(form, "Название сценария", "android.widget.EditText")
+
+
+def verify_draft(screen: Screen, operation: str, before: dict, changes: dict) -> None:
+    if (
+        device_state(screen) if operation == "move_device" else scenario_state(screen)
+    ) != before:
+        raise Failure("stale_screen")
+    current = draft(screen, operation)
+    if current != {key: changes.get(key, before[key]) for key in current}:
+        raise Failure("stale_screen")
+
+
+def editor_job(
+    phone: Phone,
+    channel: PinnedChannel,
+    session: str,
+    job: dict,
+    sent_at: float,
+    anchor: Screen,
+) -> None:
+    operation = job["operation"]
+    job_id = job["job"]
+    arguments = job["arguments"]
+    if (
+        not isinstance(job_id, str)
+        or not JOB_ID.fullmatch(job_id)
+        or not isinstance(arguments, dict)
+        or not isinstance(operation, str)
+        or operation
+        not in {*SELECTIONS, *EDITOR_LINKS, *EDITS, "inspect", "go_home", "open_houses"}
+    ):
+        raise Failure("protocol_error")
+    end = expiry(job, sent_at, 25)
+
+    def read() -> Screen:
+        return phone.screen(timeout=min(10, end - now_boot()))
+
+    def claim(step: str, screen: Screen) -> float:
+        sent = now_boot()
+        reply = channel.request(
+            "claim", session=session, job=job_id, screen=screen.name, step=step
+        )
+        if reply.get("ok") is not True:
+            raise Failure("protocol_error")
+        return min(end, expiry(reply, sent, 3))
+
+    def finish(screen: Screen, **fields: object) -> None:
+        reply = channel.request(
+            "result",
+            session=session,
+            job=job_id,
+            screen=screen.name,
+            result="verified",
+            **fields,
+        )
+        if reply.get("ok") is not True:
+            raise Failure("protocol_error")
+
+    screen = read()
+    if screen.name != job["before"] or not compare_digest(
+        screen.fingerprint, anchor.fingerprint
+    ):
+        raise Failure("stale_screen")
+
+    if operation == "inspect":
+        finish(screen, data=projection(screen, arguments))
+        return
+
+    if operation not in EDITS:
+        if operation in SELECTIONS:
+            expected = SELECTIONS[operation][3]
+        elif operation in EDITOR_LINKS:
+            expected = EDITOR_LINKS[operation][2]
+        else:
+            expected = "home" if operation == "go_home" else "houses"
+        button = navigation_target(screen, operation, arguments)
+        phone.tap(screen.click_point(button), claim("navigate", screen))
+        observed = observe_transition(read, end, screen.name, expected)
+        verify_navigation(observed, operation, arguments)
+        finish(observed)
+        return
+
+    source, expected, steps = EDITS[operation]
+    if operation not in VERIFIED_WRITE_FORMS:
+        raise Failure("write_form_unverified")
+    before, changes = arguments["before"], arguments["changes"]
+    if screen.name != source or not compare_digest(
+        screen.fingerprint.hex(), arguments["revision"]
+    ):
+        raise Failure("stale_screen")
+    if operation == "rename_scenario" and not RENAME.fullmatch(changes["name"]):
+        raise Failure("unsupported_name_input")
+    verify_draft(screen, operation, before, {})
+    for step in steps:
+        form = screen.section(DETAILS[source])
+        if step == "destination":
+            row = destination(screen, changes["house_id"], changes["room_id"])
+            if location(row) != changes:
+                raise Failure("stale_screen")
+            button = control(row, "Выбрать размещение")
+        elif step == "enabled":
+            button = control(form, "Сценарий включён", "android.widget.Switch")
+        elif step == "focus":
+            button = scenario_name_control(form)
+        elif step == "name":
+            if scenario_name_control(form).get("focused") != "true":
+                raise Failure("ambiguous_control")
+            phone.replace_focused_name(changes["name"], claim(step, screen))
+            screen = read()
+            continue
+        else:
+            verify_draft(screen, operation, before, changes)
+            button = control(form, "Сохранить")
+        phone.tap(screen.click_point(button), claim(step, screen))
+        if step != "save":
+            screen = read()
+            if screen.name != source:
+                raise Failure("unexpected_screen")
+            verify_draft(screen, operation, before, {} if step == "focus" else changes)
+
+    observed = observe_transition(read, end, source, expected)
+    state = (
+        device_state(observed)
+        if operation == "move_device"
+        else scenario_state(observed)
+    )
+    if state != {**before, **changes}:
+        raise Failure("target_unverified")
+    finish(observed, data={"object": state, "revision": observed.fingerprint.hex()})
+
+
+def observe_transition(read, end: float, source: str, expected: str) -> Screen:
+    while now_boot() < end:
+        screen = read()
+        if screen.name == expected:
+            return screen
+        if screen.name != source:
+            raise Failure("unexpected_screen")
+        time.sleep(0.25)
+    raise Failure("target_unverified")
+
+
 def with_best_effort_stop(channel: PinnedChannel, session: str, reason: str) -> None:
     try:
         channel.request("stop", session=session, reason=reason)
@@ -505,7 +933,13 @@ def run_session(phone: Phone, channel: PinnedChannel) -> None:
                 raise
             time.sleep(0.4)
     start_sent = now_boot()
-    start = channel.request("start", screen=screen.name)
+    try:
+        start = channel.request("start", screen=screen.name, editor=True)
+    except Failure as error:
+        if str(error) != "session_inactive":
+            raise
+        # HA 0.1.1 rejects the extension. The original interaction still works.
+        start = channel.request("start", screen=screen.name)
     session = start.get("session")
     if not isinstance(session, str) or not JOB_ID.fullmatch(session):
         raise Failure("protocol_error")
@@ -519,7 +953,10 @@ def run_session(phone: Phone, channel: PinnedChannel) -> None:
                 return
             reply = channel.request("poll", session=session, screen=screen.name)
             if "job" in reply:
-                navigate(phone, channel, session, reply, sent_at, screen)
+                if set(reply) == {"job", "operation", "before", "ttl", "arguments"}:
+                    editor_job(phone, channel, session, reply, sent_at, screen)
+                else:
+                    navigate(phone, channel, session, reply, sent_at, screen)
             elif reply.get("ok") is not True:
                 raise Failure("protocol_error")
             time.sleep(1.0)

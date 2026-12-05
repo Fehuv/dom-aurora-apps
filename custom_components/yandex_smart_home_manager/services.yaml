@@ -202,3 +202,83 @@ pixel_navigate:
 pixel_stop:
   name: Остановить сеанс Pixel
   description: Завершает текущий сеанс и отзывает ожидающие операции. Уже отправленное нажатие не отменяется.
+pixel_open:
+  name: Открыть объект Яндекса на Pixel
+  description: Проверяет контекст, уникальность и идентификатор перед переходом к карточке или редактору.
+  fields:
+    operation:
+      name: Переход
+      required: true
+      selector:
+        select:
+          options:
+            - go_home
+            - open_houses
+            - select_house
+            - open_device
+            - open_scenario
+            - open_device_settings
+            - open_device_location
+            - open_scenario_editor
+    id: &pixel_object_id
+      name: ID объекта в Яндексе
+      selector: {text: {}}
+    house_id: &pixel_house_id
+      name: ID текущего дома в Яндексе
+      selector: {text: {}}
+    name:
+      name: Точное видимое имя дома или объекта
+      selector: {text: {}}
+pixel_inspect:
+  name: Прочитать открытую карточку Яндекса
+  description: Возвращает разрешённые поля видимой карточки или формы и ревизию.
+  fields:
+    id:
+      <<: *pixel_object_id
+      required: true
+    house_id:
+      <<: *pixel_house_id
+      required: true
+pixel_preview:
+  name: Предварительный план изменений в Яндексе
+  description: Показывает исходные и целевые значения без сохранения.
+  fields:
+    operation:
+      name: Изменение
+      required: true
+      selector:
+        select:
+          options:
+            - move_device
+            - set_scenario_enabled
+            - rename_scenario
+    id:
+      <<: *pixel_object_id
+      required: true
+    house_id:
+      <<: *pixel_house_id
+      required: true
+    target_house_id:
+      name: ID целевого дома в Яндексе
+      selector: {text: {}}
+    target_room_id:
+      name: ID целевой комнаты в Яндексе
+      selector: {text: {}}
+    name:
+      name: Новое название сценария
+      selector: {text: {}}
+    enabled:
+      name: Состояние сценария
+      selector: {boolean: {}}
+pixel_execute:
+  name: Подтвердить точный план изменений
+  description: Выполняет только действующий одноразовый план текущего администратора в том же сеансе Pixel.
+  fields:
+    plan_id:
+      name: ID плана от pixel_preview
+      required: true
+      selector: {text: {}}
+    confirm:
+      name: Согласие с показанным diff
+      required: true
+      selector: {boolean: {}}
