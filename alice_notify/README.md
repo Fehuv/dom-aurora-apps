@@ -24,3 +24,11 @@ HA Ingress is limited to the Supervisor peer and the admin panel.
 Test: open Web UI; authorize; check /status, /households and /scenarios via
 authenticated ingress. The app is experimental until live ARM64 build and
 Yandex read are verified. No changes to existing HA integrations are required.
+
+For internal API clients, configure an independent random `read_api_token`
+(at least 32 characters) in the app options, then send Authorization: Bearer
+with that value to the container's existing internal port 8099. Only the
+documented GET inventory/health/status paths are allowed by this credential.
+It cannot start a login, see QR codes, or change devices/scenarios. Keep it
+private and rotate it independently of the Yandex token. No host port mapping
+is required. HA Ingress remains the only browser authorization interface.
