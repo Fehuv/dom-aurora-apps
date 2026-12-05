@@ -931,6 +931,46 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[1] for call in self.remote.props.call_set.await_args_list],
                          ["PairableTimeout", "Pairable", "Pairable", "PairableTimeout"])
 
+    async def test_simple_mode_refreshes_gatt_once_after_actual_disconnect(self):
+        self.setup_incoming()
+        self.remote.gatt = SimpleNamespace(
+            call_register_application=AsyncMock(), call_unregister_application=AsyncMock(),
+        )
+        self.remote.simple_mode = self.remote.auto_reconnect = True
+        await self.remote.find_tv()
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
+        await self.remote.maintain()
+        self.assertEqual(self.remote.advertising, "reconnect")
+        self.assertFalse(self.remote.refresh_pending)
+        self.remote.gatt.call_unregister_application.assert_awaited_once_with(hid.ROOT)
+        await self.remote.maintain()
+        self.remote.gatt.call_unregister_application.assert_awaited_once_with(hid.ROOT)
+        self.assertTrue((await self.remote.find_tv()).saved_le_pair)
+
+    async def test_expired_visible_window_restores_pairability_lease(self):
+        self.setup_incoming()
+        self.remote.manager.call_get_managed_objects.return_value = {}
+        policy = {"Pairable": Variant("b", False), "PairableTimeout": Variant("u", 0)}
+        self.remote.props.call_get = AsyncMock(side_effect=lambda _, name: policy[name])
+        async def change(interface, name, value):
+            policy[name] = value
+        self.remote.props.call_set = AsyncMock(side_effect=change)
+        await self.remote.prepare_pairable()
+        await self.remote.start_window(incoming=True)
+        self.remote.deadline = 0
+        await self.remote.maintain()
+        self.assertFalse(policy["Pairable"].value)
+        self.assertEqual(policy["PairableTimeout"].value, 0)
+        self.assertIsNone(self.remote.pairable_lease)
+        self.assertIsNone(self.remote.advertisement)
+
+    async def test_existing_pairability_policy_is_left_alone(self):
+        self.setup_incoming()
+        self.remote.props.call_set = AsyncMock()
+        await self.remote.prepare_pairable()
+        await self.remote.release_pairable()
+        self.remote.props.call_set.assert_not_awaited()
+
     async def test_switch_off_does_not_forget_bond_and_clears_old_observation(self):
         self.setup_incoming()
         self.remote.auto_reconnect = True
