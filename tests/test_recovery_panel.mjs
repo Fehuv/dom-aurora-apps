@@ -87,7 +87,7 @@ test("one Bluetooth switch, no technical recovery or reset controls", async () =
   await ui.node("bluetooth-toggle").onclick();
   assert.equal(ui.node("bluetooth-toggle").attrs["aria-pressed"], "true");
   assert.equal(ui.node("state").textContent, "Готов к подключению");
-  assert.match(ui.node("step").textContent, /Aurora TV Remote/);
+  assert.match(ui.node("step").textContent, /Home Assistant/);
   assert.deepEqual(ui.posts.map(({url,data})=>[url,data]), [
     ["api/bluetooth",{enabled:false}],["api/bluetooth",{enabled:true}]]);
 });
