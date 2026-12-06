@@ -19,7 +19,7 @@ from .diagnostics import runtime_status
 from .hogp import CHARACTERISTIC, KEYS, ROOT, Profile, option, uuid
 
 
-VERSION = "0.4.3"
+VERSION = "0.4.4"
 PAIR_SECONDS = 120
 CONFIRM_SECONDS = 30
 BOND_RECOVERY_SECONDS = 45
@@ -118,7 +118,7 @@ class Advertisement(ServiceInterface):
 
     @dbus_property(access=READ)
     def LocalName(self) -> 's':
-        return "Aurora TV Remote"
+        return "Home Assistant"
 
     @dbus_property(access=READ)
     def Appearance(self) -> 'q':
