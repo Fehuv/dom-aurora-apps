@@ -19,7 +19,7 @@ from .diagnostics import runtime_status
 from .hogp import CHARACTERISTIC, KEYS, ROOT, Profile, option, uuid
 
 
-VERSION = "0.4.4"
+VERSION = "0.4.5"
 PAIR_SECONDS = 120
 CONFIRM_SECONDS = 30
 BOND_RECOVERY_SECONDS = 45
@@ -33,6 +33,9 @@ ADAPTER = BLUEZ + ".Adapter1"
 PROPERTIES = "org.freedesktop.DBus.Properties"
 OBJECTS = "org.freedesktop.DBus.ObjectManager"
 DBUS = "org.freedesktop.DBus"
+FAST_ADV_MIN_MS = 20
+FAST_ADV_MAX_MS = 30
+FAST_ADV_REJECTED = {BLUEZ + ".Error." + name for name in ("NotSupported", "InvalidArguments", "Failed")}
 ADV = "/org/aurora/advertisement"
 AGENT = "/org/aurora/agent"
 READ = PropertyAccess.READ
@@ -140,6 +143,18 @@ class Advertisement(ServiceInterface):
         if self.owner.advertisement is self:
             self.owner.advertising = None
             self.owner.log("BlueZ released advertisement")
+
+
+class FastReconnectAdvertisement(Advertisement):
+    """HOGP link-loss intervals; request, not measured on-air timing."""
+
+    @dbus_property(access=READ)
+    def MinInterval(self) -> 'u':
+        return FAST_ADV_MIN_MS
+
+    @dbus_property(access=READ)
+    def MaxInterval(self) -> 'u':
+        return FAST_ADV_MAX_MS
 
 
 class Agent(ServiceInterface):
@@ -276,6 +291,7 @@ class Controller:
         self.auto_reconnect = settings.auto_reconnect
         self.simple_mode = settings.auto_reconnect
         self.pairable_lease = None
+        self.fast_reconnect_rejected = False
         self.reset_auto_rearm()
         self.lock = asyncio.Lock()
         self.history = deque(maxlen=48)
@@ -667,19 +683,34 @@ class Controller:
         self.registered = True
         self.log("GATT HID registered")
 
-    async def advertise(self, mode, deadline):
+    async def advertise(self, mode, deadline, *, fast=False):
+        if fast and (mode != "reconnect" or deadline):
+            raise ValueError("Fast advertising is only for continuous bonded reconnect")
         await self.stop_advertisement()
         timeout = math.ceil(deadline - asyncio.get_running_loop().time()) if deadline else 0
         if deadline and timeout <= 0:
             return
-        ad = Advertisement(self, mode in ("pair", "recover"), timeout)
+        cls = FastReconnectAdvertisement if fast else Advertisement
+        ad = cls(self, mode in ("pair", "recover"), timeout)
         self.advertisement = ad
-        self.bus.export(ad.path, ad)
+        bus = self.bus
+        bus.export(ad.path, ad)
         try:
             await asyncio.wait_for(self.adv.call_register_advertisement(ad.path, {}), 8)
+        except DBusError as exc:
+            if fast and exc.type in FAST_ADV_REJECTED and self.bus is bus and self.advertisement is ad:
+                # A definite negative registration reply. Unexport only the
+                # rejected object; keep the registered HID profile intact.
+                self.advertisement = None
+                self.advertising = None
+                bus.unexport(ad.path)
+            elif self.bus is bus:
+                self.reset_connection()
+            raise
         except BaseException:
             # A timed-out registration may have succeeded on BlueZ.
-            self.reset_connection()
+            if self.bus is bus:
+                self.reset_connection()
             raise
         if self.advertisement is ad and not ad.released:
             self.advertising = mode
@@ -1185,14 +1216,20 @@ class Controller:
         zero = (owned and self.adapter_status.get("advertising_count_known")
                 and self.adapter_status.get("advertising_active") == 0)
         self.auto_zero_reads = self.auto_zero_reads + 1 if zero else 0
+        fast_active = owned and isinstance(self.advertisement, FastReconnectAdvertisement)
+        upgrade = owned and not fast_active and not self.fast_reconnect_rejected
         if owned and not self.auto_rearm_at:
             self.auto_rearm_at = now + AUTO_REARM_DELAYS[0]
         if now < self.auto_retry_not_before:
             return
-        if owned and self.auto_zero_reads < 2 and now < self.auto_rearm_at:
-            return
+        # A healthy fast advertisement must stay on-air throughout the
+        # host's boot scan. Periodic rotations are only the legacy fallback.
+        if owned and self.auto_zero_reads < 2 and not upgrade:
+            if fast_active or now < self.auto_rearm_at:
+                return
 
-        reason = "missing" if not owned else "controller_zero" if self.auto_zero_reads >= 2 else "periodic"
+        reason = ("missing" if not owned else "controller_zero" if self.auto_zero_reads >= 2
+                  else "fast_upgrade" if upgrade else "periodic")
         delay = AUTO_REARM_DELAYS[self.auto_rearm_step]
         self.auto_retry_not_before = now + AUTO_REARM_MIN_GAP
         self.auto_rearm_at = now + delay
@@ -1210,7 +1247,28 @@ class Controller:
         current = await self.find_tv()
         if not current or current.path != tv.path or not current.saved_le_pair or self.has_le_link(current):
             return
-        await self.advertise("reconnect", 0)
+        if not self.fast_reconnect_rejected:
+            try:
+                await self.advertise("reconnect", 0, fast=True)
+            except DBusError as exc:
+                if exc.type not in FAST_ADV_REJECTED:
+                    raise
+                self.fast_reconnect_rejected = True
+                self.log("Fast reconnect advertising rejected by BlueZ; using standard intervals")
+                await self.connect()
+                current = await self.find_tv()
+                if not current or current.path != tv.path or not current.saved_le_pair or self.has_le_link(current):
+                    return
+                await self.register()
+                current = await self.find_tv()
+                if not current or current.path != tv.path or not current.saved_le_pair or self.has_le_link(current):
+                    return
+                await self.advertise("reconnect", 0)
+            else:
+                self.log(f"Automatic reconnect advertising ({reason}); requested {FAST_ADV_MIN_MS}-{FAST_ADV_MAX_MS} ms, continuous")
+                return
+        else:
+            await self.advertise("reconnect", 0)
         self.log(f"Automatic reconnect advertisement armed ({reason}); next check in {delay}s")
 
     async def maintain(self):
@@ -1346,6 +1404,9 @@ class Controller:
                    "encrypted_le_observed": bool(tv and tv.connected and self.profile.encrypted_le),
                    "services_resolved": bool(tv and tv.services_resolved)},
             "advertising": self.advertising, "seconds": math.ceil(self.pair_seconds),
+            "reconnect_advertising_interval_ms": [FAST_ADV_MIN_MS, FAST_ADV_MAX_MS]
+                if isinstance(self.advertisement, FastReconnectAdvertisement) and self.advertising == "reconnect" else None,
+            "fast_advertising_fallback": self.fast_reconnect_rejected,
             "pairing_mode": self.pairing_mode, "window_result": self.window_result,
             "confirmation_result": self.confirmation_result,
             "gatt_refresh_pending": self.refresh_pending,
