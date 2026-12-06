@@ -257,7 +257,7 @@ class Profile:
         battery = ROOT + "/service2"
         self.objects[dis] = Service(0x180A)
         self.add("manufacturer", 0x2A29, ENCRYPT_READ, b"DOM Aurora", dis)
-        self.add("model", 0x2A24, ENCRYPT_READ, b"Aurora TV Remote", dis)
+        self.add("model", 0x2A24, ENCRYPT_READ, b"Home Assistant", dis)
         # Bluetooth SIG 0xFFFF is reserved for internal/testing use.
         self.add("pnp", 0x2A50, ENCRYPT_READ, bytes.fromhex("01ffff00000001"), dis)
         self.objects[battery] = Service(0x180F)
