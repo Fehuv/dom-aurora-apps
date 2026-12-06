@@ -50,8 +50,15 @@ final class Prefs {
                 ? manager.getEnabledAccessibilityServiceList(android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
                 : manager.getInstalledAccessibilityServiceList();
             for (android.accessibilityservice.AccessibilityServiceInfo info : list) {
-                if (component(c).equals(info.getComponentName())) return true;
-                if (component(c).equals(ComponentName.unflattenFromString(info.getId()))) return true;
+                String id = info.getId();
+                if (id != null && component(c).equals(ComponentName.unflattenFromString(id))) return true;
+                android.content.pm.ResolveInfo resolve = info.getResolveInfo();
+                android.content.pm.ServiceInfo service = resolve == null ? null : resolve.serviceInfo;
+                if (service != null && service.packageName != null && service.name != null) {
+                    String name = service.name.startsWith(".")
+                        ? service.packageName + service.name : service.name;
+                    if (component(c).equals(new ComponentName(service.packageName, name))) return true;
+                }
             }
         } catch (RuntimeException e) {
             // Diagnostics do not grant any authority when the OS denies a read.
