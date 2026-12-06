@@ -6,14 +6,18 @@ import android.content.Intent;
 
 public final class BootReceiver extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
-        String action = intent.getAction();
-        if (!Intent.ACTION_BOOT_COMPLETED.equals(action)
-                && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) return;
-        if (!Prefs.enabled(context) || !Prefs.granted(context)) return;
-        try {
-            context.startForegroundService(new Intent(context, ReconnectService.class));
-        } catch (RuntimeException e) {
-            Prefs.status(context, "YaOS не разрешила фоновый запуск. Откройте Home Assistant Link.");
+        if (Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())) {
+            // Previous experimental GATT mode must not run after upgrade.
+            Prefs.get(context).edit().putBoolean("enabled", false).apply();
+            return;
         }
+        if (!Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) return;
+        if (!Prefs.menuEnabled(context) || !Prefs.granted(context)) return;
+        if (!Prefs.menuAccess(context)) {
+            Prefs.status(context, "Спецвозможность Home Assistant Link выключена.");
+            return;
+        }
+        Prefs.status(context, "Автоподключение при запуске ТВ запрошено.");
+        Prefs.requestMenu(context, true);
     }
 }
