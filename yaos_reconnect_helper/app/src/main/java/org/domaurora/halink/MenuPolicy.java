@@ -16,7 +16,8 @@ final class MenuPolicy {
     static Screen screen(Collection<String> labels) {
         Set<String> s = new HashSet<>();
         for (String value : labels) s.add(normalize(value));
-        if (s.contains("home assistant") && s.contains("переименовать") && s.contains("удалить")) {
+        if (s.contains("home assistant") && s.contains("переименовать") && s.contains("удалить")
+                && !s.contains("пульты и аксессуары") && !s.contains("добавить устройство")) {
             if (s.contains("отключить") && !s.contains("подключить")) return Screen.CONNECTED;
             if (s.contains("подключить") && !s.contains("отключить")) return Screen.DEVICE;
         }
