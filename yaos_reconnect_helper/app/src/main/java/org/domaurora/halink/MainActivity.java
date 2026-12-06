@@ -114,6 +114,8 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        // Never start the old ordinary GATT client in the new menu mode.
+        Prefs.get(this).edit().putBoolean("enabled", false).apply();
         selected = state == null ? Prefs.peer(this) : state.getString("selected", Prefs.peer(this));
         requesting = state != null && state.getBoolean("requesting", false);
 
@@ -223,8 +225,8 @@ public final class MainActivity extends Activity {
                                 || peer.getAddress().equals(Prefs.peer(this))) peers.add(peer);
                     }
                     peers.sort(Comparator.comparing(BluetoothDevice::getAddress));
-                    if (Prefs.enabled(this)) selected = Prefs.peer(this);
-                    if (selectedPeer() == null && !Prefs.enabled(this)) {
+                    if (Prefs.menuEnabled(this)) selected = Prefs.peer(this);
+                    if (selectedPeer() == null && !Prefs.menuEnabled(this)) {
                         selected = peers.size() == 1 ? peers.get(0).getAddress() : "";
                     }
                     if (peers.isEmpty()) listMessage = "Сохранённый Home Assistant не найден";
@@ -238,7 +240,7 @@ public final class MainActivity extends Activity {
     }
 
     private void choosePeer() {
-        if (Prefs.enabled(this) || peers.isEmpty()) return;
+        if (Prefs.menuEnabled(this) || peers.isEmpty()) return;
         String[] names = new String[peers.size()];
         int checked = -1;
         for (int i = 0; i < peers.size(); i++) {
@@ -255,9 +257,8 @@ public final class MainActivity extends Activity {
     }
 
     private void toggle() {
-        if (Prefs.enabled(this)) {
-            Prefs.get(this).edit().putBoolean("enabled", false).apply();
-            stopService(new Intent(this, ReconnectService.class));
+        if (Prefs.menuEnabled(this)) {
+            Prefs.get(this).edit().putBoolean("menu_enabled", false).apply();
             Prefs.status(this, "Автоподключение выключено");
             reload();
             return;
@@ -277,25 +278,40 @@ public final class MainActivity extends Activity {
                 reload();
                 return;
             }
-            Prefs.get(this).edit().putString("peer", peer.getAddress()).putBoolean("enabled", true).apply();
-            Prefs.status(this, "Запуск автоподключения…");
-            startForegroundService(new Intent(this, ReconnectService.class));
+            if (!Prefs.menuAccess(this)) {
+                new AlertDialog.Builder(this).setTitle("Автоматическое подключение через меню YaOS")
+                    .setMessage("Разрешите специальную возможность Home Assistant Link. Она действует только при включённом автоподключении, распознаёт штатное меню Bluetooth и нажимает Home Assistant → Подключить. Не читает другие приложения, не удаляет пары и не вводит код. После выдачи разрешения вернитесь сюда и включите автоподключение.")
+                    .setPositiveButton("Открыть настройки", (dialog, which) -> {
+                        try {
+                            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                        } catch (RuntimeException e) {
+                            Prefs.status(this, "Откройте настройки ТВ → Специальные возможности → Home Assistant Link.");
+                            showStatus();
+                        }
+                    }).setNegativeButton("Отмена", null).show();
+                return;
+            }
+            Prefs.get(this).edit().putString("peer", peer.getAddress())
+                .putBoolean("menu_enabled", true).apply();
+            Prefs.status(this, "Запускаю проверку штатного меню YaOS…");
+            Prefs.requestMenu(this, false);
         } catch (RuntimeException e) {
-            Prefs.get(this).edit().putBoolean("enabled", false).apply();
-            Prefs.status(this, "YaOS не разрешила запуск службы");
+            Prefs.get(this).edit().putBoolean("menu_enabled", false).apply();
+            Prefs.status(this, "YaOS не разрешила запуск автоматизации");
         }
         showStatus();
     }
 
     private void showStatus() {
-        boolean enabled = Prefs.enabled(this);
+        boolean enabled = Prefs.menuEnabled(this);
         boolean granted = Prefs.granted(this);
         BluetoothDevice peer = selectedPeer();
         explanation.setText(!granted
             ? "Разрешите Bluetooth. Затем выберите сохранённый пульт."
-            : "Пара сохраняется. Приложение не изменяет настройки Bluetooth телевизора.");
+            : "Автоматически открывает штатное меню Bluetooth и подключает сохранённый Home Assistant при запуске ТВ.");
         toggle.setText(enabled ? "Автоподключение: ВКЛ · Выключить"
-            : !granted ? "Разрешить Bluetooth" : "Включить автоподключение");
+            : !granted ? "Разрешить Bluetooth"
+            : !Prefs.menuAccess(this) ? "Разрешить управление меню" : "Включить автоподключение");
         toggle.setEnabled(enabled || !granted || peer != null);
         selector.setEnabled(granted && !enabled && !peers.isEmpty());
         selector.setText(peer != null ? peerLabel(peer)
