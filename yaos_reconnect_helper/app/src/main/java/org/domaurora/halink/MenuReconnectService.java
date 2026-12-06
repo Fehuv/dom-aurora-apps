@@ -24,6 +24,9 @@ import java.util.List;
 /** Explicitly opted-in, bounded automation of only the observed YaOS Bluetooth menu. */
 @SuppressLint("MissingPermission")
 public final class MenuReconnectService extends AccessibilityService {
+    private static volatile MenuReconnectService active;
+    static boolean isConnected() { return active != null; }
+
     private final Handler main = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
     private boolean running;
@@ -45,16 +48,21 @@ public final class MenuReconnectService extends AccessibilityService {
         prefs = Prefs.get(this);
         prefs.registerOnSharedPreferenceChangeListener(listener);
         scope(null);
+        active = this;
+        if (!Prefs.menuEnabled(this)) {
+            Prefs.status(this, "Служба подключена Android. Можно включить автоподключение.");
+        }
         schedule();
     }
 
     private void scope(String pkg) {
         AccessibilityServiceInfo info = getServiceInfo();
         if (info == null) return;
-        // No event stream when idle. Only the resolved system settings package
-        // is monitored during an explicitly enabled, time-bounded run.
+        // Keep a valid nonzero event mask while idle, scoped to our own app.
+        // No event content is read in onAccessibilityEvent. Other packages are
+        // inspected only during the explicitly enabled, time-bounded run.
         info.packageNames = new String[]{pkg == null ? getPackageName() : pkg};
-        info.eventTypes = pkg == null ? 0
+        info.eventTypes = pkg == null ? AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
             : AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED | AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED;
         info.notificationTimeout = 250;
         setServiceInfo(info);
@@ -270,10 +278,23 @@ public final class MenuReconnectService extends AccessibilityService {
         if (running) finish("Автоматизация остановлена Android.");
     }
 
-    @Override public void onDestroy() {
-        if (prefs != null) prefs.unregisterOnSharedPreferenceChangeListener(listener);
+    private void detach() {
+        if (active == this) active = null;
+        if (prefs != null) {
+            prefs.unregisterOnSharedPreferenceChangeListener(listener);
+            prefs = null;
+        }
         main.removeCallbacksAndMessages(null);
         running = false;
+    }
+
+    @Override public boolean onUnbind(Intent intent) {
+        detach();
+        return super.onUnbind(intent);
+    }
+
+    @Override public void onDestroy() {
+        detach();
         super.onDestroy();
     }
 }
