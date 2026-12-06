@@ -13,11 +13,14 @@ public final class BootReceiver extends BroadcastReceiver {
         }
         if (!Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) return;
         if (!Prefs.menuEnabled(context) || !Prefs.granted(context)) return;
-        if (!Prefs.menuAccess(context)) {
+        // BOOT_COMPLETED can arrive before AccessibilityService is bound.
+        // Queue only an earlier user opt-in; actual execution still requires
+        // Android to bind the authorized service. Never grant permissions.
+        if (Boolean.FALSE.equals(Prefs.menuConfigured(context)) && !Prefs.menuAccess(context)) {
             Prefs.status(context, "Спецвозможность Home Assistant Link выключена.");
             return;
         }
-        Prefs.status(context, "Автоподключение при запуске ТВ запрошено.");
+        Prefs.status(context, "Автоподключение запрошено. Ожидание запуска службы Android.");
         Prefs.requestMenu(context, true);
     }
 }
