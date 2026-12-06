@@ -1,18 +1,13 @@
-# Aurora TV Remote — direct phone connection (Android)
+# Аврора · HA — 1.1.0 (Android, локальный мост)
 
-One button in the Android remote calls Android's public BluetoothHidDevice.connect() for an already bonded TV. This is the same API used by the proven third-party Bluetooth Remote, not a GATT client and not HA's reconnect endpoint.
+APK открывает реальный существующий интерфейс HA, а не отдельный пульт. При первом запуске указать свой адрес HA, выбрать Аврору или Графиню, войти обычным способом. Это отдельный клиент, не официальное Companion-приложение. Вход Companion не переносится; уведомления, датчики, разрешения камеры/микрофона не реализованы в этом клиенте.
 
-## Use
-Open the app on the phone, press Подключить, grant Nearby devices if required, and select the already paired TV once. Later taps reconnect to the saved device; no bond removal, server, TV APK, ADB, Wi-Fi, or BlueZ changes. Android only allows one registered HID app at a time; exit other HID remote apps first. Connection status is based on HID profile callback and not a successful API submission. Direct arrow/OK/back/home/menu and media reports use the same report map as the existing Aurora profile. Test navigation physically on YaOS before declaring acceptance. The application is foreground-only and releases its profile when it goes to the background.
+Проверено чтением действующей конфигурации: aurora-palace-lab/demo → aurora-palace-tv-tile-theme-v1 → aurora-palace-tv-tile-v1 → aurora-palace-universal-tv-v19; grafinia-palace/home → aurora-palace-universal-theme-v1 → v19. Тестовый grafinya-preview/v14 использует другой runtime, не входит в эту версию.
 
-## Frontend integration contract
-From an explicitly tapped link in an Android HA Companion dashboard, launch:
-`intent://connect#Intent;scheme=aurora-tv;package=org.domaurora.phoneremote;end`
+WebMessageListener + document-start script с точным выбранным origin, main frame, проверка пути. Только существующий кухонный пульт v19 с allow_commands=true. p14Poll/p14Paint/p14Fetch изменяются исключительно внутри Android WebView; серверные файлы HA, дизайн, BlueZ, ТВ, Wi-Fi и остальные комнаты остаются неизменными. Нет сетевого слушателя, передачи HA-токенов мосту, root или Accessibility. Состояние берётся из Bluetooth HID callback и getConnectionState, а не из принятия команды. Если выбран локальный пульт, ошибки не отправляют клавиши через Pi. При закрытии окна пульта, смене комнаты, уходе со страницы или из приложения освобождается профиль.
 
-The native screen opens and initiates the connection using the stored TV (or the one-time selector). The native screen sends all its key presses directly. It does NOT make existing HA web buttons local, and it does not expose a network listener or externally callable key commands. Do not deploy the dashboard link until the native APK is installed and the real TV connection is verified. For the existing tested third-party app a link app://io.github.jqssun.btremote merely opens it, not a verified connect action; do not label it as automatic connection.
+Один раз разрешить Nearby devices, выбрать уже сопряжённый кухонный телевизор. Далее нажать существующую кнопку «Подключить». На Android одновременно регистрируется один HID Device app, поэтому прежнее приложение Bluetooth Remote нужно закрыть. Регистрация временно отключает HID Host телефона (поведение системного API). Стрелки, OK и остальные поддержанные HID-клавиши направляются напрямую с телефона. Громкость HID использует шаг телевизора, не программный шаг 1%. Включение, источники и сетевые команды HA не меняются.
 
-## iPhone
-No supported public Bluetooth HID Device API equivalent on stock iOS. Apple DTS explicitly states iOS apps cannot publish HOGP services: https://developer.apple.com/forums/thread/858265 . Do not add a false Connect action or silently fall back to HA. A separate verified compatible direct transport is required. No iOS implementation is claimed by this Android-only change.
+HTTPS предпочтителен; HTTP только локальный адрес после явного предупреждения. Нет обхода TLS. Не утверждаем работоспособность iPhone (публичного HID Device API для этой задачи нет). Прежний Companion остаётся установленным и не меняется.
 
-## Scope / acceptance
-No changes to HA add-ons, integrations, system Bluetooth, existing dashboards or television settings. Debug APK is a first physical candidate; build and unit tests verify code and report bytes, not RF behavior. Acceptance: select known bonded TV once; tap Connect; verify arrow and OK/back/home; close/reopen and connect again after TV restart. Test a real Android Companion intent link before integrating into either theme.
+Приёмка: Node/Java-тесты и сборка APK, затем проверить настоящий Pixel, подключение к ТВ, стрелку/OK, закрытие/открытие, переключение комнат. Тесты не доказывают работу Bluetooth на реальном железе. Откат — закрыть/удалить только APK-мост, не менять HA.

@@ -15,7 +15,7 @@ final class HidReports {
         ENTER(KEYBOARD, 0x28), BACK(CONSUMER, 0x224),
         HOME(CONSUMER, 0x223), MENU(CONSUMER, 0x40),
         LOUDER(CONSUMER, 0xE9), QUIETER(CONSUMER, 0xEA),
-        MUTE(CONSUMER, 0xE2), PLAY(CONSUMER, 0xCD);
+        MUTE(CONSUMER, 0xE2), PLAY(CONSUMER, 0xCD), NEXT(CONSUMER, 0xB5), PREVIOUS(CONSUMER, 0xB6);
         final int id, usage;
         Key(int id, int usage) { this.id = id; this.usage = usage; }
         byte[] down() {

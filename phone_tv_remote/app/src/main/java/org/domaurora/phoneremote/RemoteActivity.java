@@ -10,179 +10,187 @@ import android.bluetooth.BluetoothHidDevice;
 import android.bluetooth.BluetoothHidDeviceAppSdpSettings;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
-import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.graphics.Color;
-import android.graphics.drawable.GradientDrawable;
+import android.net.http.SslError;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.view.Gravity;
-import android.widget.Button;
+import android.text.InputType;
+import android.webkit.CookieManager;
+import android.webkit.SslErrorHandler;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
-import java.util.ArrayDeque;
+import androidx.webkit.JavaScriptReplyProxy;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
-/** Foreground-only remote. No network, HA API, root, scan, or pairing reset. */
+/** Native HID controller behind the existing HA kitchen remote, no second remote UI. */
 @SuppressLint("MissingPermission")
 public final class RemoteActivity extends Activity {
-    private static final String STORE = "local_tv";
-    private static final int PERMISSION = 91;
-    private static final int CREAM = Color.rgb(249,231,195);
-    private static final int GOLD = Color.rgb(223,189,129);
-    private static final int INK = Color.rgb(31,35,43);
-    private final Handler main = new Handler(Looper.getMainLooper());
-    private final List<Button> keys = new ArrayList<>();
-    private final ArrayDeque<HidReports.Key> queue = new ArrayDeque<>();
-    private TextView status, selected;
-    private Button connect, choose;
+    private static final String STORE="local_tv";
+    private static final int PERMISSION=91;
+    private static final Map<String,HidReports.Key> KEYS=Map.ofEntries(
+        Map.entry("up",HidReports.Key.UP),Map.entry("down",HidReports.Key.DOWN),
+        Map.entry("left",HidReports.Key.LEFT),Map.entry("right",HidReports.Key.RIGHT),
+        Map.entry("ok",HidReports.Key.OK),Map.entry("back",HidReports.Key.BACK),
+        Map.entry("home",HidReports.Key.HOME),Map.entry("menu",HidReports.Key.MENU),
+        Map.entry("volume_up",HidReports.Key.LOUDER),Map.entry("volume_down",HidReports.Key.QUIETER),
+        Map.entry("mute",HidReports.Key.MUTE),Map.entry("play_pause",HidReports.Key.PLAY),
+        Map.entry("next",HidReports.Key.NEXT),Map.entry("previous",HidReports.Key.PREVIOUS));
+    private final Handler main=new Handler(Looper.getMainLooper());
     private BluetoothAdapter adapter;
     private BluetoothDevice peer;
     private BluetoothHidDevice hid;
-    private boolean foreground, requested, pending, registered, connected, bootProtocol, sending;
+    private WebView web;
+    private BridgeScope scope;
+    private AlertDialog chooser;
+    private boolean foreground,sessionRequested,pending,registered,registerIssued,connected,bootProtocol,sending,selecting,permissionPending;
     private int generation;
+    private String message="Пульт Pixel не подключён";
+    private JavaScriptReplyProxy pressReply;
+    private int pressId;
 
-    @Override public void onCreate(Bundle saved) {
+    @Override public void onCreate(Bundle saved){
         super.onCreate(saved);
-        BluetoothManager manager = getSystemService(BluetoothManager.class);
-        adapter = manager == null ? null : manager.getAdapter();
-        makeUi();
-        requested = isConnectIntent(getIntent());
+        BluetoothManager manager=getSystemService(BluetoothManager.class);
+        adapter=manager==null?null:manager.getAdapter();
+        BridgeScope old=BridgeScope.parse(getSharedPreferences(STORE,MODE_PRIVATE).getString("server",""));
+        if(old==null)configure();else openDashboard(old);
     }
-    private static boolean isConnectIntent(Intent i) {
-        return i != null && Intent.ACTION_VIEW.equals(i.getAction())
-            && i.getData() != null && "aurora-tv".equals(i.getData().getScheme())
-            && "connect".equals(i.getData().getHost());
-    }
-    @Override public void onNewIntent(Intent i) {
-        super.onNewIntent(i);
-        setIntent(i);
-        if (isConnectIntent(i)) {
-            if (foreground) begin();
-            else requested = true;
-        }
-    }
-    @Override protected void onResume() {
-        super.onResume();
-        foreground = true;
-        updateUi();
-        if (requested) {
-            requested = false;
-            main.post(this::begin);
-        }
-    }
-    @Override protected void onStop() {
-        foreground = false;
-        stop("Пульт отключён");
-        super.onStop();
-    }
-    @Override protected void onDestroy() {
+    @Override protected void onResume(){super.onResume();foreground=true;}
+    @Override protected void onStop(){foreground=false;stop("Пульт отключён");super.onStop();}
+    @Override protected void onDestroy(){
         stop(null);
+        if(web!=null){web.stopLoading();web.destroy();web=null;}
         super.onDestroy();
     }
-    private boolean granted() {
-        return checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+    @Override public void onBackPressed(){if(web!=null&&web.canGoBack()){web.goBack();return;}super.onBackPressed();}
+    private boolean granted(){return checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)==PackageManager.PERMISSION_GRANTED;}
+    private String stored(){return getSharedPreferences(STORE,MODE_PRIVATE).getString("peer","");}
+    private boolean activePage(){return foreground&&web!=null&&scope!=null&&scope.dashboard(web.getUrl());}
+    private void note(String text){message=text;}
+    private void updateUi(){}
+
+    private void configure(){
+        LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);
+        int p=Math.round(24*getResources().getDisplayMetrics().density);l.setPadding(p,p,p,p);
+        TextView tip=new TextView(this);tip.setText("Введите адрес вашего HA без пути, например http://192.168.1.10:8123. Предпочтителен HTTPS.");l.addView(tip);
+        EditText url=new EditText(this);url.setSingleLine(true);url.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);
+        url.setText(getSharedPreferences(STORE,MODE_PRIVATE).getString("server",""));l.addView(url);
+        AlertDialog d=new AlertDialog.Builder(this).setTitle("Адрес Home Assistant").setView(l)
+            .setPositiveButton("Аврора",null).setNeutralButton("Графиня",null)
+            .setNegativeButton("Отмена",(dlg,w)->finish()).setCancelable(false).create();
+        d.setOnShowListener(v->{
+            d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(b->chooseServer(d,url,"/aurora-palace-lab/demo"));
+            d.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(b->chooseServer(d,url,"/grafinia-palace/home"));
+        });d.show();
     }
-    private String stored() { return getSharedPreferences(STORE, MODE_PRIVATE).getString("peer", ""); }
-    private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
-    private GradientDrawable shape(int color) {
-        GradientDrawable d = new GradientDrawable();
-        d.setColor(color);
-        d.setCornerRadius(dp(18));
-        d.setStroke(dp(1), Color.rgb(149,113,60));
-        return d;
+    private void chooseServer(AlertDialog dialog,EditText field,String path){
+        BridgeScope chosen=BridgeScope.parse(field.getText().toString());
+        if(chosen==null){field.setError("Нужен HTTPS или локальный HTTP без пути");return;}
+        Runnable commit=()->{
+            getSharedPreferences(STORE,MODE_PRIVATE).edit().putString("server",chosen.origin).putString("dashboard",path).apply();
+            dialog.dismiss();openDashboard(chosen);
+        };
+        if(chosen.origin.startsWith("http://")){
+            new AlertDialog.Builder(this).setTitle("Локальная сеть без HTTPS")
+                .setMessage("Только для доверенной домашней сети. Вход и страница HA передаются без шифрования.")
+                .setPositiveButton("Открыть",(v,w)->commit.run()).setNegativeButton("Отмена",null).show();
+        }else commit.run();
     }
-    private Button button(String text) {
-        Button b = new Button(this);
-        b.setAllCaps(false);
-        b.setText(text);
-        b.setTextColor(INK);
-        b.setTextSize(20);
-        b.setBackground(shape(GOLD));
-        b.setMinHeight(dp(56));
-        b.setPadding(dp(6),dp(8),dp(6),dp(8));
-        return b;
-    }
-    private TextView label(String t, int size) {
-        TextView v = new TextView(this);
-        v.setText(t);
-        v.setTextSize(size);
-        v.setTextColor(CREAM);
-        v.setGravity(Gravity.CENTER);
-        return v;
-    }
-    private void add(LinearLayout l, android.view.View v, int height) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, height < 0 ? height : dp(height));
-        lp.topMargin = dp(8); lp.bottomMargin = dp(4);
-        l.addView(v,lp);
-    }
-    private void makeUi() {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        scroll.setBackgroundColor(INK);
-        LinearLayout column = new LinearLayout(this);
-        column.setOrientation(LinearLayout.VERTICAL);
-        column.setPadding(dp(20),dp(20),dp(20),dp(20));
-        scroll.addView(column);
-        add(column,label("Aurora · ТВ",29),-2);
-        selected = label("Телевизор не выбран",17);
-        add(column,selected,-2);
-        connect = button("Подключить");
-        connect.setOnClickListener(v -> begin());
-        add(column,connect,60);
-        status = label("Прямое Bluetooth-подключение",17);
-        add(column,status,-2);
-        row(column,new String[]{"↑"},new HidReports.Key[]{HidReports.Key.UP});
-        row(column,new String[]{"←","OK","→"},new HidReports.Key[]{HidReports.Key.LEFT,HidReports.Key.OK,HidReports.Key.RIGHT});
-        row(column,new String[]{"↓"},new HidReports.Key[]{HidReports.Key.DOWN});
-        row(column,new String[]{"Назад","Домой","Меню"},new HidReports.Key[]{HidReports.Key.BACK,HidReports.Key.HOME,HidReports.Key.MENU});
-        row(column,new String[]{"−","Без звука","+"},new HidReports.Key[]{HidReports.Key.QUIETER,HidReports.Key.MUTE,HidReports.Key.LOUDER});
-        row(column,new String[]{"Пауза / ▶"},new HidReports.Key[]{HidReports.Key.PLAY});
-        choose = button("Выбрать другой ТВ");
-        choose.setTextSize(15);
-        choose.setOnClickListener(v -> select(false));
-        add(column,choose,48);
-        add(column,label("Телефон → ТВ · без сервера HA",14),-2);
-        setContentView(scroll);
-        updateUi();
-    }
-    private void row(LinearLayout column,String[] titles,HidReports.Key[] reports) {
-        LinearLayout row = new LinearLayout(this);
-        row.setGravity(Gravity.CENTER);
-        for (int i=0;i<titles.length;i++) {
-            Button b = button(titles[i]);
-            HidReports.Key key = reports[i];
-            b.setTag(key);
-            b.setOnClickListener(v -> send(key));
-            keys.add(b);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,dp(64),1);
-            lp.setMargins(dp(4),dp(4),dp(4),dp(4));
-            row.addView(b,lp);
+    private void openDashboard(BridgeScope chosen){
+        scope=chosen;
+        if(!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+            ||!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)){
+            new AlertDialog.Builder(this).setMessage("Android WebView не поддерживает локальный мост. Обновите Android System WebView.")
+                .setPositiveButton("Закрыть",(v,w)->finish()).show();return;
         }
-        add(column,row,-2);
+        try{
+            String js;
+            try(InputStream in=getAssets().open("phone-bridge.js")){
+                java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream();byte[] buf=new byte[4096];int n;
+                while((n=in.read(buf))!=-1)out.write(buf,0,n);
+                js=new String(out.toByteArray(),StandardCharsets.UTF_8);
+            }
+            web=new WebView(this);
+            WebSettings settings=web.getSettings();
+            settings.setJavaScriptEnabled(true);settings.setDomStorageEnabled(true);
+            settings.setAllowFileAccess(false);settings.setAllowContentAccess(false);
+            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);settings.setSupportMultipleWindows(false);
+            CookieManager.getInstance().setAcceptCookie(true);CookieManager.getInstance().setAcceptThirdPartyCookies(web,false);
+            web.setWebViewClient(new WebViewClient(){
+                @Override public boolean shouldOverrideUrlLoading(WebView v,WebResourceRequest r){return r.isForMainFrame()&&!scope.sameOrigin(r.getUrl().toString());}
+                @Override public void onReceivedSslError(WebView v,SslErrorHandler h,SslError e){h.cancel();}
+                @Override public void onPageStarted(WebView v,String url,android.graphics.Bitmap icon){
+                    stop("Страница обновлена. Нажмите «Подключить».");
+                    if(!scope.sameOrigin(url))v.stopLoading();
+                }
+                @Override public void doUpdateVisitedHistory(WebView v,String url,boolean reload){if(!scope.dashboard(url))stop("Пульт закрыт");}
+            });
+            WebViewCompat.addWebMessageListener(web,"AuroraPhoneHid",Set.of(scope.origin),
+                (view,data,sourceOrigin,isMainFrame,reply)->{
+                    if(view==web&&isMainFrame&&scope.sameOrigin(sourceOrigin.toString())&&activePage())handle(data.getData(),reply);
+                });
+            WebViewCompat.addDocumentStartJavaScript(web,js,Set.of(scope.origin));
+            setContentView(web);
+            String path=getSharedPreferences(STORE,MODE_PRIVATE).getString("dashboard","/aurora-palace-lab/demo");
+            if(!scope.dashboard(scope.origin+path))path="/aurora-palace-lab/demo";
+            web.loadUrl(scope.origin+path);
+        }catch(Exception e){
+            if(web!=null){web.destroy();web=null;}
+            new AlertDialog.Builder(this).setMessage("Не удалось открыть HA с локальным мостом.")
+                .setPositiveButton("Настройки",(v,w)->configure()).setNegativeButton("Закрыть",(v,w)->finish()).show();
+        }
     }
-    private void note(String text) { if (status != null) status.setText(text); }
-    private void updateUi() {
-        if (connect == null) return;
-        connect.setEnabled(!pending && !connected);
-        connect.setText(connected ? "Подключено" : pending ? "Подключение…" : "Подключить");
-        connect.setAlpha(connected ? 0.8f : 1f);
-        choose.setEnabled(!pending && !connected);
-        for (Button b : keys) {
-            HidReports.Key key = (HidReports.Key)b.getTag();
-            boolean enabled = connected && (!bootProtocol || key.id == HidReports.KEYBOARD || key == HidReports.Key.OK);
-            b.setEnabled(enabled);
-            b.setAlpha(enabled ? 1f : .45f);
-        }
-        String title = stored().isEmpty() ? "Телевизор не выбран" : "Сохранённый телевизор";
-        if (granted() && peer != null) {
-            try { if (peer.getName()!=null) title=peer.getName(); } catch (RuntimeException ignored) {}
-        }
-        selected.setText(title);
+    private void handle(String data,JavaScriptReplyProxy reply){
+        if(data==null||data.length()>512)return;
+        int id=-1;
+        try{
+            JSONObject request=new JSONObject(data);id=request.getInt("id");if(id<1)return;
+            String op=request.getString("op");
+            if(op.equals("key")){
+                if(request.length()!=3){respond(reply,id,false);return;}
+                HidReports.Key key=KEYS.get(request.getString("key"));
+                if(key==null){respond(reply,id,false);return;}
+                send(key,reply,id);return;
+            }
+            if(request.length()!=2){respond(reply,id,false);return;}
+            switch(op){
+                case "status":respond(reply,id,true);break;
+                case "connect":sessionRequested=true;begin();respond(reply,id,true);break;
+                case "disconnect":stop("Пульт закрыт");respond(reply,id,true);break;
+                default:respond(reply,id,false);
+            }
+        }catch(Exception e){if(id>0)respond(reply,id,false);}
+    }
+    private boolean ready(){
+        if(!sessionRequested||!activePage()||!connected||!registered||hid==null||peer==null||!granted())return false;
+        try{return hid.getConnectionState(peer)==BluetoothProfile.STATE_CONNECTED;}catch(RuntimeException e){return false;}
+    }
+    private void respond(JavaScriptReplyProxy reply,int id,boolean ok){
+        if(reply==null)return;
+        try{
+            boolean actual=ready();JSONArray keys=new JSONArray();
+            if(actual)for(Map.Entry<String,HidReports.Key> e:KEYS.entrySet())
+                if(!bootProtocol||e.getValue().id==HidReports.KEYBOARD||e.getValue()==HidReports.Key.OK)keys.put(e.getKey());
+            reply.postMessage(new JSONObject().put("id",id).put("ok",ok)
+                .put("state",actual?"connected":pending||selecting||permissionPending?"connecting":"disconnected")
+                .put("keys",keys).put("message",message).toString());
+        }catch(Exception ignored){}
     }
     private List<BluetoothDevice> bonded() {
         List<BluetoothDevice> list = new ArrayList<>(adapter.getBondedDevices());
@@ -190,8 +198,8 @@ public final class RemoteActivity extends Activity {
         return list;
     }
     private void select(boolean startAfter) {
-        if (!foreground || pending || connected) return;
-        if (!granted()) { requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, PERMISSION); return; }
+        if (!activePage() || !sessionRequested || pending || connected || selecting || permissionPending) return;
+        if (!granted()) { permissionPending=true;note("Разрешите Bluetooth на Pixel");requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, PERMISSION);return; }
         try {
             if (adapter == null || !adapter.isEnabled()) { note("Включите Bluetooth на телефоне."); return; }
             List<BluetoothDevice> devices = bonded();
@@ -201,19 +209,23 @@ public final class RemoteActivity extends Activity {
                 BluetoothDevice d=devices.get(i);
                 labels[i]=(d.getName()==null?"Bluetooth":d.getName())+" · "+d.getAddress();
             }
-            new AlertDialog.Builder(this).setTitle("Один раз выберите свой телевизор")
+            selecting=true;
+            note("Выберите кухонный ТВ на Pixel");
+            chooser=new AlertDialog.Builder(this).setTitle("Один раз выберите кухонный телевизор")
                 .setItems(labels,(dialog,index)->{
-                    if(!foreground)return;
+                    selecting=false;chooser=null;
+                    if(!activePage()||!sessionRequested)return;
                     peer=devices.get(index);
                     getSharedPreferences(STORE,MODE_PRIVATE).edit().putString("peer",peer.getAddress()).apply();
-                    updateUi();
                     if(startAfter)begin();
-                }).setNegativeButton("Отмена",null).show();
+                }).setNegativeButton("Отмена",(dialog,w)->{selecting=false;chooser=null;note("Выбор отменён");})
+                .setOnCancelListener(dialog->{selecting=false;chooser=null;note("Выбор отменён");}).create();
+            chooser.show();
         } catch(RuntimeException e) { note("Не удалось прочитать список Bluetooth."); }
     }
     private void begin() {
-        if (!foreground || pending || connected) return;
-        if (!granted()) { requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, PERMISSION); return; }
+        if (!activePage() || !sessionRequested || pending || connected || selecting || permissionPending) return;
+        if (!granted()) { permissionPending=true;note("Разрешите Bluetooth на Pixel");requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, PERMISSION);return; }
         try {
             if(adapter==null||!adapter.isEnabled()){note("Включите Bluetooth на телефоне.");return;}
             peer=null;
@@ -227,7 +239,7 @@ public final class RemoteActivity extends Activity {
                 @Override public void onServiceConnected(int profile,BluetoothProfile proxy){
                     main.post(()->{
                         if(profile!=BluetoothProfile.HID_DEVICE)return;
-                        if(run!=generation||!foreground){
+                        if(run!=generation||!activePage()||!sessionRequested){
                             try{adapter.closeProfileProxy(profile,proxy);}catch(RuntimeException ignored){}
                             return;
                         }
@@ -247,7 +259,7 @@ public final class RemoteActivity extends Activity {
     }
     @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] results){
         super.onRequestPermissionsResult(code,permissions,results);
-        if(code==PERMISSION){if(granted())begin();else note("Разрешение Bluetooth не выдано.");}
+        if(code==PERMISSION){permissionPending=false;if(granted()&&sessionRequested&&activePage())begin();else note("Нажмите «Подключить» после выдачи разрешения.");}
     }
     private void register(int run){
         try {
@@ -255,9 +267,9 @@ public final class RemoteActivity extends Activity {
                 "Aurora TV Remote","Local keyboard and remote","Aurora",
                 (byte)(BluetoothHidDevice.SUBCLASS1_KEYBOARD|BluetoothHidDevice.SUBCLASS2_REMOTE_CONTROL),
                 HidReports.DESCRIPTOR);
-            if(!hid.registerApp(sdp,null,null,getMainExecutor(),new BluetoothHidDevice.Callback(){
+            registerIssued=hid.registerApp(sdp,null,null,getMainExecutor(),new BluetoothHidDevice.Callback(){
                 @Override public void onAppStatusChanged(BluetoothDevice pluggedDevice,boolean active){
-                    if(run!=generation||!foreground)return;
+                    if(run!=generation||!activePage()||!sessionRequested)return;
                     if(!active){stop("Android не зарегистрировал HID. Закройте другой Bluetooth-пульт.");return;}
                     if(registered)return;
                     registered=true;
@@ -271,13 +283,13 @@ public final class RemoteActivity extends Activity {
                     }catch(RuntimeException e){stop("Ошибка подключения к ТВ.");}
                 }
                 @Override public void onConnectionStateChanged(BluetoothDevice device,int state){
-                    if(run!=generation||!foreground)return;
+                    if(run!=generation||!activePage()||!sessionRequested)return;
                     if(!device.equals(peer)){
                         if(state==BluetoothProfile.STATE_CONNECTED)stop("Подключился другой хост. Команды не отправляю.");
                         return;
                     }
                     if(state==BluetoothProfile.STATE_CONNECTED&&registered)markConnected();
-                    else if(state==BluetoothProfile.STATE_DISCONNECTED&&(connected||registered))stop("ТВ отключён. Нажмите «Подключить».");
+                    else if(state==BluetoothProfile.STATE_DISCONNECTED&&connected)stop("ТВ отключён. Нажмите «Подключить».");
                 }
                 @Override public void onSetProtocol(BluetoothDevice device,byte protocol){
                     if(run!=generation||!device.equals(peer))return;
@@ -306,7 +318,8 @@ public final class RemoteActivity extends Activity {
                 @Override public void onVirtualCableUnplug(BluetoothDevice device){
                     if(run==generation&&device.equals(peer))stop("Телевизор удалил сопряжение.");
                 }
-            }))stop("HID занят или недоступен. Закройте другой Bluetooth-пульт.");
+            });
+            if(!registerIssued)stop("HID занят или недоступен. Закройте другой Bluetooth-пульт.");
         }catch(RuntimeException e){stop("Не удалось зарегистрировать пульт.");}
     }
     private void markConnected(){
@@ -314,47 +327,41 @@ public final class RemoteActivity extends Activity {
         note("Пульт подключён напрямую");
         updateUi();
     }
-    private void send(HidReports.Key key){
-        if(!foreground||!connected||hid==null||queue.size()>=4)return;
-        if(bootProtocol&&key==HidReports.Key.OK)key=HidReports.Key.ENTER;
-        if(bootProtocol&&key.id!=HidReports.KEYBOARD)return;
-        queue.add(key); next();
-    }
-    private void next(){
-        if(sending||!connected||hid==null||queue.isEmpty())return;
-        final HidReports.Key key=queue.remove();
-        if(bootProtocol&&key.id!=HidReports.KEYBOARD){next();return;}
+    private void send(HidReports.Key wanted,JavaScriptReplyProxy reply,int id){
+        if(!ready()||sending){respond(reply,id,false);return;}
+        HidReports.Key key=bootProtocol&&wanted==HidReports.Key.OK?HidReports.Key.ENTER:wanted;
+        if(bootProtocol&&key.id!=HidReports.KEYBOARD){respond(reply,id,false);return;}
         final int run=generation;
         try{
-            if(hid.getConnectionState(peer)!=BluetoothProfile.STATE_CONNECTED||!hid.sendReport(peer,key.id,key.down())){
-                stop("Команда не передана: соединение потеряно.");return;
-            }
-            sending=true;
+            if(!hid.sendReport(peer,key.id,key.down())){stop("Команда не передана");respond(reply,id,false);return;}
+            sending=true;pressReply=reply;pressId=id;
             main.postDelayed(()->{
                 if(run!=generation||hid==null||!connected)return;
                 try{
-                    if(!hid.sendReport(peer,key.id,key.up())){stop("Не удалось отпустить клавишу.");return;}
-                    sending=false;next();
-                }catch(RuntimeException e){stop("Связь с ТВ потеряна.");}
+                    if(!hid.sendReport(peer,key.id,key.up())){stop("Не удалось отпустить клавишу");return;}
+                    sending=false;pressReply=null;respond(reply,id,true);
+                }catch(RuntimeException e){stop("Связь с ТВ потеряна");}
             },65);
-        }catch(RuntimeException e){stop("Связь с ТВ потеряна.");}
+        }catch(RuntimeException e){stop("Связь с ТВ потеряна");respond(reply,id,false);}
     }
-    private void stop(String message){
-        ++generation;
+    private void stop(String text){
+        ++generation;sessionRequested=false;
         main.removeCallbacksAndMessages(null);
-        BluetoothHidDevice old=hid;
-        hid=null;queue.clear();sending=false;pending=false;connected=false;registered=false;bootProtocol=false;
+        if(chooser!=null){chooser.dismiss();chooser=null;}
+        BluetoothHidDevice old=hid;boolean owned=registered,issued=registerIssued;
+        JavaScriptReplyProxy reply=pressReply;int id=pressId;pressReply=null;
+        hid=null;pending=false;connected=false;registered=false;registerIssued=false;
+        sending=false;bootProtocol=false;selecting=false;permissionPending=false;
         if(old!=null){
             try{
-                if(granted()&&peer!=null&&old.getConnectionState(peer)==BluetoothProfile.STATE_CONNECTED){
-                    old.sendReport(peer,1,new byte[8]);old.sendReport(peer,2,new byte[2]);
-                    old.disconnect(peer);
+                if(owned&&granted()&&peer!=null&&old.getConnectionState(peer)==BluetoothProfile.STATE_CONNECTED){
+                    old.sendReport(peer,1,new byte[8]);old.sendReport(peer,2,new byte[2]);old.disconnect(peer);
                 }
             }catch(RuntimeException ignored){}
-            try{old.unregisterApp();}catch(RuntimeException ignored){}
+            if(issued)try{old.unregisterApp();}catch(RuntimeException ignored){}
             try{adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE,old);}catch(RuntimeException ignored){}
         }
-        if(message!=null)note(message);
-        updateUi();
+        if(text!=null)note(text);
+        if(reply!=null)respond(reply,id,false);
     }
 }

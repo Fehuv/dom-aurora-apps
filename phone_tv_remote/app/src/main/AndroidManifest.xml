@@ -2,19 +2,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-feature android:name="android.hardware.bluetooth" android:required="true"/>
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
-    <application android:allowBackup="false" android:label="Aurora TV Remote"
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <application android:allowBackup="false" android:usesCleartextTraffic="true" android:label="Аврора · HA"
         android:icon="@android:drawable/ic_menu_manage"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name=".RemoteActivity" android:exported="true" android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW"/>
-                <category android:name="android.intent.category.DEFAULT"/>
-                <category android:name="android.intent.category.BROWSABLE"/>
-                <data android:scheme="aurora-tv" android:host="connect"/>
             </intent-filter>
         </activity>
     </application>

@@ -25,18 +25,20 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+      - name: Test existing remote adapter
+        run: node --test phone_tv_remote/tests/phone-bridge.test.cjs
       - name: Test and build APK
         run: gradle -p phone_tv_remote --no-daemon testDebugUnitTest assembleDebug
       - name: Verify APK
         run: |
           APK=phone_tv_remote/app/build/outputs/apk/debug/app-debug.apk
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$APK"
-          cp "$APK" Aurora-Phone-Remote-1.0.0.apk
-          sha256sum Aurora-Phone-Remote-1.0.0.apk > SHA256SUMS.txt
+          cp "$APK" Aurora-HA-Bridge-1.1.0.apk
+          sha256sum Aurora-HA-Bridge-1.1.0.apk > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: Aurora-Phone-Remote-1.0.0
+          name: Aurora-HA-Bridge-1.1.0
           path: |
-            Aurora-Phone-Remote-1.0.0.apk
+            Aurora-HA-Bridge-1.1.0.apk
             SHA256SUMS.txt
           if-no-files-found: error
