@@ -955,6 +955,124 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.remote.gatt.call_unregister_application.assert_awaited_once_with(hid.ROOT)
         self.assertTrue((await self.remote.find_tv()).saved_le_pair)
 
+    async def test_automatic_reconnect_rearms_silently_lost_advertisement(self):
+        self.setup_incoming()
+        self.remote.simple_mode = self.remote.auto_reconnect = True
+        objects = self.remote.manager.call_get_managed_objects.return_value
+        objects[TV_PATH] = device(connected=False)
+        objects[self.remote.adapter] = {
+            hid.BLUEZ + ".LEAdvertisingManager1": {
+                "SupportedInstances": Variant("y", 2),
+                "ActiveInstances": Variant("y", 1),
+            }
+        }
+        await self.remote.maintain()
+        first = self.remote.advertisement
+        self.assertIsNotNone(first)
+        self.assertEqual(self.remote.advertising, "reconnect")
+        self.assertEqual(first.Timeout, 0)
+        self.assertFalse(first.Discoverable)
+        await self.remote.maintain()
+        self.remote.adv.call_register_advertisement.assert_awaited_once()
+        objects[self.remote.adapter][hid.BLUEZ + ".LEAdvertisingManager1"]["ActiveInstances"] = Variant("y", 0)
+        self.remote.auto_retry_not_before = 0
+        self.remote.auto_rearm_at = asyncio.get_running_loop().time() + 100
+        await self.remote.maintain()
+        self.remote.adv.call_register_advertisement.assert_awaited_once()
+        await self.remote.maintain()
+        self.assertIsNot(first, self.remote.advertisement)
+        self.assertEqual(self.remote.adv.call_register_advertisement.await_count, 2)
+        self.assertFalse(self.remote.advertisement.Discoverable)
+        self.remote.props.call_get.assert_not_awaited()
+        self.remote.agent_manager.call_register_agent.assert_not_awaited()
+        self.assertTrue((await self.remote.find_tv()).saved_le_pair)
+
+    async def test_automatic_reconnect_rearms_with_backoff_without_rebuilding_gatt(self):
+        self.setup_incoming()
+        self.remote.gatt = SimpleNamespace(
+            call_register_application=AsyncMock(), call_unregister_application=AsyncMock(),
+        )
+        self.remote.simple_mode = self.remote.auto_reconnect = True
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
+        await self.remote.maintain()
+        for attempt in range(1, 5):
+            self.remote.auto_retry_not_before = 0
+            self.remote.auto_rearm_at = asyncio.get_running_loop().time() - 1
+            await self.remote.maintain()
+            self.assertEqual(self.remote.adv.call_register_advertisement.await_count, attempt + 1)
+            await self.remote.maintain()
+            self.assertEqual(self.remote.adv.call_register_advertisement.await_count, attempt + 1)
+        self.assertEqual(self.remote.auto_rearm_step, len(hid.AUTO_REARM_DELAYS) - 1)
+        self.remote.gatt.call_unregister_application.assert_not_awaited()
+        self.remote.agent_manager.call_register_agent.assert_not_awaited()
+
+    async def test_automatic_reconnect_stale_le_channels_with_classic_link(self):
+        self.setup_incoming()
+        self.remote.gatt = SimpleNamespace(
+            call_register_application=AsyncMock(), call_unregister_application=AsyncMock(),
+        )
+        self.remote.simple_mode = self.remote.auto_reconnect = True
+        await self.remote.find_tv()
+        for name in ("keyboard", "consumer"):
+            self.addCleanup(self.remote.profile.reports[name].acquire(TV_PATH).close)
+        obj = self.remote.manager.call_get_managed_objects.return_value[TV_PATH]
+        obj[hid.LE_BEARER] = {"Connected": Variant("b", False),
+                              "Paired": Variant("b", True), "Bonded": Variant("b", True)}
+        await self.remote.maintain()
+        self.assertFalse(self.remote.profile.encrypted_le)
+        self.assertEqual(self.remote.ready_keys(await self.remote.find_tv()), [])
+        self.assertEqual(self.remote.advertising, "reconnect")
+        self.remote.gatt.call_unregister_application.assert_not_awaited()
+
+    async def test_automatic_reconnect_two_sleep_wake_cycles_keep_bond(self):
+        self.setup_incoming()
+        self.remote.gatt = SimpleNamespace(
+            call_register_application=AsyncMock(), call_unregister_application=AsyncMock(),
+        )
+        self.remote.simple_mode = self.remote.auto_reconnect = True
+        objects = self.remote.manager.call_get_managed_objects.return_value
+        for cycle in range(1, 3):
+            objects[TV_PATH] = device()
+            await self.remote.find_tv()
+            for name in ("keyboard", "consumer"):
+                self.addCleanup(self.remote.profile.reports[name].acquire(TV_PATH).close)
+            await self.remote.maintain()
+            self.assertEqual(len(self.remote.ready_keys(await self.remote.find_tv())), 14)
+            self.assertEqual(self.remote.auto_rearm_at, 0)
+            objects[TV_PATH] = device(connected=False)
+            await self.remote.maintain()
+            self.assertEqual(self.remote.ready_keys(await self.remote.find_tv()), [])
+            self.assertEqual(self.remote.advertising, "reconnect")
+            self.assertEqual(self.remote.gatt.call_unregister_application.await_count, cycle)
+            await self.remote.maintain()
+            self.assertEqual(self.remote.gatt.call_unregister_application.await_count, cycle)
+            self.assertTrue((await self.remote.find_tv()).saved_le_pair)
+        objects[TV_PATH] = device()
+        await self.remote.find_tv()
+        for name in ("keyboard", "consumer"):
+            self.addCleanup(self.remote.profile.reports[name].acquire(TV_PATH).close)
+        before = self.remote.adv.call_register_advertisement.await_count
+        await self.remote.maintain()
+        self.assertEqual(len(self.remote.ready_keys(await self.remote.find_tv())), 14)
+        self.assertEqual(self.remote.adv.call_register_advertisement.await_count, before)
+        self.remote.agent_manager.call_register_agent.assert_not_awaited()
+
+    async def test_automatic_rearm_rechecks_peer_after_removing_old_advertisement(self):
+        self.setup_incoming()
+        self.remote.simple_mode = self.remote.auto_reconnect = True
+        objects = self.remote.manager.call_get_managed_objects.return_value
+        objects[TV_PATH] = device(connected=False)
+        await self.remote.maintain()
+        async def host_connects(*args):
+            objects[TV_PATH] = device()
+        self.remote.adv.call_unregister_advertisement.side_effect = host_connects
+        self.remote.auto_retry_not_before = 0
+        self.remote.auto_rearm_at = asyncio.get_running_loop().time() - 1
+        await self.remote.maintain()
+        self.remote.adv.call_register_advertisement.assert_awaited_once()
+        self.assertTrue((await self.remote.find_tv()).connected)
+        self.remote.agent_manager.call_register_agent.assert_not_awaited()
+
     async def test_expired_visible_window_restores_pairability_lease(self):
         self.setup_incoming()
         self.remote.manager.call_get_managed_objects.return_value = {}
