@@ -3,20 +3,28 @@ package org.domaurora.halink;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
 import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
+import android.util.TypedValue;
 import android.view.Gravity;
-import android.widget.ArrayAdapter;
+import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Spinner;
 import android.widget.TextView;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -24,12 +32,20 @@ import java.util.Locale;
 
 @SuppressLint("MissingPermission")
 public final class MainActivity extends Activity {
+    private static final int REQUEST_NEARBY = 1;
+    private static final int BG = Color.rgb(14, 25, 38);
+    private static final int TEXT = Color.rgb(244, 249, 253);
+    private static final int MUTED = Color.rgb(191, 210, 224);
     private final Handler main = new Handler(Looper.getMainLooper());
     private final List<BluetoothDevice> peers = new ArrayList<>();
     private TextView status;
-    private Spinner selector;
+    private TextView explanation;
+    private Button selector;
     private Button toggle;
     private Button reload;
+    private String selected = "";
+    private String listMessage = "";
+    private boolean requesting;
     private final Runnable update = new Runnable() {
         @Override public void run() {
             showStatus();
@@ -37,79 +53,205 @@ public final class MainActivity extends Activity {
         }
     };
 
+    private int dp(float value) {
+        return Math.round(TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics()));
+    }
+
+    private GradientDrawable surface(int fill, int stroke, int strokeDp) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(fill);
+        shape.setCornerRadius(dp(12));
+        shape.setStroke(dp(strokeDp), stroke);
+        return shape;
+    }
+
+    private Button action(String title) {
+        Button b = new Button(this);
+        b.setText(title);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        b.setGravity(Gravity.CENTER);
+        b.setSingleLine(false);
+        b.setPadding(dp(20), dp(14), dp(20), dp(14));
+        b.setMinHeight(dp(64));
+        b.setMinimumHeight(dp(64));
+        b.setFocusable(true);
+        b.setFocusableInTouchMode(false);
+        StateListDrawable backgrounds = new StateListDrawable();
+        backgrounds.addState(new int[]{-android.R.attr.state_enabled},
+            surface(Color.rgb(34, 48, 62), Color.rgb(67, 83, 98), 1));
+        backgrounds.addState(new int[]{android.R.attr.state_pressed},
+            surface(Color.rgb(27, 128, 163), Color.WHITE, 3));
+        backgrounds.addState(new int[]{android.R.attr.state_focused},
+            surface(Color.rgb(0, 105, 150), Color.WHITE, 3));
+        backgrounds.addState(new int[]{},
+            surface(Color.rgb(40, 66, 88), Color.rgb(103, 137, 161), 1));
+        b.setBackground(backgrounds);
+        b.setBackgroundTintList(null);
+        b.setTextColor(new ColorStateList(new int[][]{
+            new int[]{-android.R.attr.state_enabled}, new int[]{}
+        }, new int[]{MUTED, TEXT}));
+        b.setId(View.generateViewId());
+        return b;
+    }
+
+    private void addAction(LinearLayout layout, Button b) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(12);
+        layout.addView(b, lp);
+    }
+
+    private TextView label(String value, int sp, int color) {
+        TextView t = new TextView(this);
+        t.setText(value);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        t.setTextColor(color);
+        t.setLineSpacing(dp(2), 1f);
+        return t;
+    }
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        selected = state == null ? Prefs.peer(this) : state.getString("selected", Prefs.peer(this));
+        requesting = state != null && state.getBoolean("requesting", false);
+
         ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(BG);
+        scroll.setClipToPadding(false);
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setPadding(40, 30, 40, 30);
-        layout.setGravity(Gravity.CENTER_HORIZONTAL);
-        scroll.addView(layout);
-        TextView heading = new TextView(this);
-        heading.setText("Home Assistant Link");
-        heading.setTextSize(32);
-        layout.addView(heading);
-        TextView explanation = new TextView(this);
-        explanation.setText("Экспериментальный помощник YaOS. Использует только сохранённую пару Home Assistant, не удаляет её и не подменяет системный HID-пульт.");
-        explanation.setTextSize(19);
-        layout.addView(explanation);
-        selector = new Spinner(this);
-        layout.addView(selector, new LinearLayout.LayoutParams(-1, 72));
-        toggle = new Button(this);
-        toggle.setTextSize(21);
-        layout.addView(toggle, new LinearLayout.LayoutParams(-1, 76));
+        layout.setPadding(dp(40), dp(28), dp(40), dp(28));
+        layout.setGravity(Gravity.TOP | Gravity.START);
+        scroll.addView(layout, new ScrollView.LayoutParams(
+            ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+
+        layout.addView(label("Home Assistant Link", 32, TEXT));
+        explanation = label("Подключение сохранённого пульта Home Assistant", 19, MUTED);
+        LinearLayout.LayoutParams explanationLp = new LinearLayout.LayoutParams(-1, -2);
+        explanationLp.topMargin = dp(10);
+        explanationLp.bottomMargin = dp(14);
+        layout.addView(explanation, explanationLp);
+
+        toggle = action("Разрешить Bluetooth");
         toggle.setOnClickListener(v -> toggle());
-        reload = new Button(this);
-        reload.setText("Обновить список");
-        layout.addView(reload, new LinearLayout.LayoutParams(-1, 64));
+        addAction(layout, toggle);
+        selector = action("Выбрать Home Assistant");
+        selector.setOnClickListener(v -> choosePeer());
+        addAction(layout, selector);
+        reload = action("Обновить список");
         reload.setOnClickListener(v -> reload());
-        status = new TextView(this);
-        status.setTextSize(19);
-        layout.addView(status);
+        addAction(layout, reload);
+
+        status = label("", 20, TEXT);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(-1, -2);
+        statusLp.topMargin = dp(24);
+        layout.addView(status, statusLp);
         setContentView(scroll);
         reload();
         toggle.requestFocus();
+
+        if (!Prefs.granted(this) && !requesting && !Prefs.get(this).getBoolean("nearby_asked", false)) {
+            main.post(() -> {
+                if (!isFinishing() && !Prefs.granted(this)) requestNearby(false);
+            });
+        }
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        out.putString("selected", selected);
+        out.putBoolean("requesting", requesting);
+        super.onSaveInstanceState(out);
     }
 
     private static boolean isHomeAssistant(String name) {
         return name != null && name.replace(" ", "").toLowerCase(Locale.ROOT).equals("homeassistant");
     }
 
+    private void requestNearby(boolean explicit) {
+        if (requesting || Prefs.granted(this)) return;
+        if (explicit && Prefs.get(this).getBoolean("nearby_asked", false)
+                && !shouldShowRequestPermissionRationale(Manifest.permission.BLUETOOTH_CONNECT)) {
+            try {
+                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName())));
+            } catch (RuntimeException e) {
+                Prefs.status(this, "Откройте настройки ТВ → Приложения → Home Assistant Link → Разрешения.");
+                showStatus();
+            }
+            return;
+        }
+        requesting = true;
+        Prefs.get(this).edit().putBoolean("nearby_asked", true).apply();
+        try {
+            requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, REQUEST_NEARBY);
+        } catch (RuntimeException e) {
+            requesting = false;
+            Prefs.status(this, "YaOS не открыла запрос разрешения. Выдайте доступ в настройках приложения.");
+            showStatus();
+        }
+    }
+
+    private BluetoothDevice selectedPeer() {
+        for (BluetoothDevice peer : peers) {
+            if (peer.getAddress().equals(selected)) return peer;
+        }
+        return null;
+    }
+
+    private String peerLabel(BluetoothDevice peer) {
+        String address = peer.getAddress();
+        return "Home Assistant · " + address.substring(address.length() - 5);
+    }
+
     private void reload() {
         peers.clear();
-        List<String> names = new ArrayList<>();
+        listMessage = "";
         if (!Prefs.granted(this)) {
-            names.add("Необходимо разрешение «Устройства поблизости»");
+            listMessage = "Разрешите доступ к устройствам поблизости";
         } else {
             try {
                 BluetoothManager manager = getSystemService(BluetoothManager.class);
                 BluetoothAdapter adapter = manager == null ? null : manager.getAdapter();
-                if (adapter != null && adapter.isEnabled()) {
+                if (adapter == null || !adapter.isEnabled()) {
+                    listMessage = "Bluetooth телевизора выключен";
+                } else {
                     for (BluetoothDevice peer : adapter.getBondedDevices()) {
                         if (isHomeAssistant(peer.getName()) || isHomeAssistant(peer.getAlias())
                                 || peer.getAddress().equals(Prefs.peer(this))) peers.add(peer);
                     }
+                    peers.sort(Comparator.comparing(BluetoothDevice::getAddress));
+                    if (Prefs.enabled(this)) selected = Prefs.peer(this);
+                    if (selectedPeer() == null && !Prefs.enabled(this)) {
+                        selected = peers.size() == 1 ? peers.get(0).getAddress() : "";
+                    }
+                    if (peers.isEmpty()) listMessage = "Сохранённый Home Assistant не найден";
                 }
-                peers.sort(Comparator.comparing(BluetoothDevice::getAddress));
-                for (BluetoothDevice peer : peers) {
-                    String address = peer.getAddress();
-                    names.add("Home Assistant · " + address.substring(address.length() - 5));
-                }
-                if (names.isEmpty()) names.add("Сохранённый Home Assistant не найден");
             } catch (RuntimeException e) {
                 peers.clear();
-                names.clear();
-                names.add("Не удалось прочитать список Bluetooth");
+                listMessage = "Не удалось прочитать список Bluetooth";
             }
         }
-        ArrayAdapter<String> rows = new ArrayAdapter<>(this,
-            android.R.layout.simple_spinner_item, names);
-        rows.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        selector.setAdapter(rows);
-        for (int i = 0; i < peers.size(); i++) {
-            if (peers.get(i).getAddress().equals(Prefs.peer(this))) selector.setSelection(i);
-        }
         showStatus();
+    }
+
+    private void choosePeer() {
+        if (Prefs.enabled(this) || peers.isEmpty()) return;
+        String[] names = new String[peers.size()];
+        int checked = -1;
+        for (int i = 0; i < peers.size(); i++) {
+            names[i] = peerLabel(peers.get(i));
+            if (peers.get(i).getAddress().equals(selected)) checked = i;
+        }
+        new AlertDialog.Builder(this).setTitle("Сохранённые устройства")
+            .setSingleChoiceItems(names, checked, (dialog, which) -> {
+                selected = peers.get(which).getAddress();
+                dialog.dismiss();
+                showStatus();
+                toggle.requestFocus();
+            }).setNegativeButton("Отмена", null).show();
     }
 
     private void toggle() {
@@ -117,20 +259,20 @@ public final class MainActivity extends Activity {
             Prefs.get(this).edit().putBoolean("enabled", false).apply();
             stopService(new Intent(this, ReconnectService.class));
             Prefs.status(this, "Автоподключение выключено");
-            showStatus();
+            reload();
             return;
         }
         if (!Prefs.granted(this)) {
-            requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, 1);
+            requestNearby(true);
             return;
         }
-        if (peers.isEmpty() || selector.getSelectedItemPosition() >= peers.size()) {
+        BluetoothDevice peer = selectedPeer();
+        if (peer == null) {
             Prefs.status(this, "Сначала выберите уже сопряжённый Home Assistant");
-            showStatus();
+            reload();
             return;
         }
         try {
-            BluetoothDevice peer = peers.get(selector.getSelectedItemPosition());
             if (peer.getBondState() != BluetoothDevice.BOND_BONDED) {
                 reload();
                 return;
@@ -147,20 +289,49 @@ public final class MainActivity extends Activity {
 
     private void showStatus() {
         boolean enabled = Prefs.enabled(this);
-        selector.setEnabled(!enabled);
-        toggle.setText(enabled ? "Автоподключение: ВКЛ" : "Автоподключение: ВЫКЛ");
-        status.setText(Prefs.get(this).getString("status",
-            "Выберите Home Assistant и включите автоподключение"));
+        boolean granted = Prefs.granted(this);
+        BluetoothDevice peer = selectedPeer();
+        explanation.setText(!granted
+            ? "Разрешите Bluetooth. Затем выберите сохранённый пульт."
+            : "Пара сохраняется. Приложение не изменяет настройки Bluetooth телевизора.");
+        toggle.setText(enabled ? "Автоподключение: ВКЛ · Выключить"
+            : !granted ? "Разрешить Bluetooth" : "Включить автоподключение");
+        toggle.setEnabled(enabled || !granted || peer != null);
+        selector.setEnabled(granted && !enabled && !peers.isEmpty());
+        selector.setText(peer != null ? peerLabel(peer)
+            : listMessage.isEmpty() ? "Выбрать Home Assistant" : listMessage);
+        reload.setEnabled(granted);
+        reload.setText("Обновить список");
+        String current = Prefs.get(this).getString("status", "");
+        if (!granted) {
+            status.setText("Для запуска требуется разрешение «Устройства поблизости»."
+                + (current.isEmpty() ? "" : "\n" + current));
+        } else if (!enabled && !listMessage.isEmpty()) {
+            status.setText(listMessage + "\nСопряжение не удаляется. Проверьте раздел «Пульты и аксессуары» телевизора.");
+        } else {
+            status.setText(current.isEmpty()
+                ? "Выберите Home Assistant и включите автоподключение" : current);
+        }
     }
 
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
+        if (code != REQUEST_NEARBY) return;
+        requesting = false;
+        if (Prefs.granted(this)) {
+            Prefs.status(this, "Доступ Bluetooth разрешён");
+        } else {
+            Prefs.status(this, "Разрешение не выдано. Повторите запрос или откройте настройки приложения.");
+        }
         reload();
-        if (code == 1 && Prefs.granted(this) && !peers.isEmpty()) toggle.requestFocus();
+        if (toggle.isEnabled()) toggle.requestFocus();
+        else if (selector.isEnabled()) selector.requestFocus();
+        else if (reload.isEnabled()) reload.requestFocus();
     }
 
     @Override protected void onResume() {
         super.onResume();
+        reload();
         main.removeCallbacks(update);
         main.post(update);
     }
