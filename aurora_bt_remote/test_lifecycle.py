@@ -43,6 +43,14 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.remote.registered = True
         self.addCleanup(self.remote.profile.reset)
 
+    async def test_home_assistant_name_matches_advertisement_and_device_information(self):
+        for pairing in (True, False):
+            advertisement = hid.Advertisement(self.remote, pairing, 120 if pairing else 0)
+            self.assertEqual(advertisement.LocalName, "Home Assistant")
+            self.assertEqual(advertisement.ServiceUUIDs, [hogp.uuid(0x1812)])
+            self.assertEqual(advertisement.Discoverable, pairing)
+        self.assertEqual(self.remote.profile.characteristics["model"].value, b"Home Assistant")
+
     async def test_selection_is_exact_and_adapter_scoped(self):
         self.remote.manager.call_get_managed_objects.return_value = {
             OTHER_PATH: device("02:00:00:00:00:02"),
