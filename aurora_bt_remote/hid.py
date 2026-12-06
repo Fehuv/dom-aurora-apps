@@ -24,6 +24,8 @@ PAIR_SECONDS = 120
 CONFIRM_SECONDS = 30
 BOND_RECOVERY_SECONDS = 45
 BOND_RECOVERY_SETUP_SECONDS = 12
+AUTO_REARM_DELAYS = (15, 30, 60, 120)
+AUTO_REARM_MIN_GAP = 5
 BLUEZ = "org.bluez"
 DEVICE = BLUEZ + ".Device1"
 LE_BEARER = BLUEZ + ".Bearer.LE1"
@@ -274,6 +276,7 @@ class Controller:
         self.auto_reconnect = settings.auto_reconnect
         self.simple_mode = settings.auto_reconnect
         self.pairable_lease = None
+        self.reset_auto_rearm()
         self.lock = asyncio.Lock()
         self.history = deque(maxlen=48)
         self.profile = Profile(self.accepts_peer, self.log)
@@ -577,6 +580,7 @@ class Controller:
         self.was_ready = False
         self.resume_on_loss = False
         self.refresh_pending = False
+        self.reset_auto_rearm()
         self.profile.reset()
 
     def track_connection(self, connected):
@@ -622,6 +626,7 @@ class Controller:
             "roles": option(properties, "Roles", "as", []),
             "advertising_supported": option(advertising, "SupportedInstances", "y", 0),
             "advertising_active": option(advertising, "ActiveInstances", "y", 0),
+            "advertising_count_known": "ActiveInstances" in advertising,
         }
         matches = [
             (path, interfaces[DEVICE])
@@ -1133,6 +1138,81 @@ class Controller:
             return self.window_result
         return None
 
+    def reset_auto_rearm(self):
+        self.auto_rearm_at = 0
+        self.auto_retry_not_before = 0
+        self.auto_rearm_step = 0
+        self.auto_zero_reads = 0
+
+    @staticmethod
+    def has_le_link(tv):
+        return bool(tv and tv.connected and tv.le_connected is not False)
+
+    async def maintain_automatic_reconnect(self, tv):
+        """Keep this peripheral's saved-bond advertisement healthy.
+
+        No outgoing Device1.Connect, automatic pairing, trust changes,
+        adapter-wide reset or deletion of keys. Only the TV can initiate the
+        HOGP central link. Periodic rearm is a bounded recovery strategy,
+        not evidence that the remote host has scanned or connected.
+        """
+        if not tv or not tv.saved_le_pair:
+            self.reset_auto_rearm()
+            return
+        if self.has_le_link(tv):
+            # Never refresh GATT or rotate advertising during an active
+            # LE link (including an incomplete HID subscription).
+            self.reset_auto_rearm()
+            return
+
+        # A fresh bearer snapshot is authoritative even if a disconnect
+        # signal or the last notification socket close was missed.
+        if self.profile.encrypted_le or any(report.ready for report in self.profile.reports.values()):
+            self.profile.reset()
+            self.refresh_pending = self.registered
+            self.log("Selected LE absent; discarded stale HID channels")
+
+        if self.refresh_pending and self.registered and not tv.connected:
+            await self.refresh_profile(tv.path)
+            self.reset_auto_rearm()
+            tv = await self.find_tv()
+            if not tv or not tv.saved_le_pair or self.has_le_link(tv):
+                return
+
+        now = asyncio.get_running_loop().time()
+        owned = bool(self.advertising == "reconnect" and self.advertisement is not None
+                     and not self.advertisement.released)
+        zero = (owned and self.adapter_status.get("advertising_count_known")
+                and self.adapter_status.get("advertising_active") == 0)
+        self.auto_zero_reads = self.auto_zero_reads + 1 if zero else 0
+        if owned and not self.auto_rearm_at:
+            self.auto_rearm_at = now + AUTO_REARM_DELAYS[0]
+        if now < self.auto_retry_not_before:
+            return
+        if owned and self.auto_zero_reads < 2 and now < self.auto_rearm_at:
+            return
+
+        reason = "missing" if not owned else "controller_zero" if self.auto_zero_reads >= 2 else "periodic"
+        delay = AUTO_REARM_DELAYS[self.auto_rearm_step]
+        self.auto_retry_not_before = now + AUTO_REARM_MIN_GAP
+        self.auto_rearm_at = now + delay
+        self.auto_rearm_step = min(self.auto_rearm_step + 1, len(AUTO_REARM_DELAYS) - 1)
+        self.auto_zero_reads = 0
+
+        # Removal and registration can yield to a host connection. Re-read
+        # the configured peer after each operation; never interrupt a link
+        # that arrived while we were preparing an advertisement.
+        await self.stop_advertisement()
+        current = await self.find_tv()
+        if not current or current.path != tv.path or not current.saved_le_pair or self.has_le_link(current):
+            return
+        await self.register()
+        current = await self.find_tv()
+        if not current or current.path != tv.path or not current.saved_le_pair or self.has_le_link(current):
+            return
+        await self.advertise("reconnect", 0)
+        self.log(f"Automatic reconnect advertisement armed ({reason}); next check in {delay}s")
+
     async def maintain(self):
         if self.pairable_lease is not None and not self.pairing_mode:
             await self.release_pairable()
@@ -1173,11 +1253,9 @@ class Controller:
             if bonded:
                 self.reconnect_deadline = asyncio.get_running_loop().time() + PAIR_SECONDS
                 self.log("Selected LE HID lost; bounded reconnect armed")
-        if self.reconnect_enabled and bonded:
-            if (self.simple_mode and self.auto_reconnect and not connected and self.refresh_pending
-                    and self.registered):
-                # Only once after a real disconnect; recheck peer before unregistering.
-                await self.refresh_profile(tv.path)
+        if self.simple_mode and self.auto_reconnect and bonded:
+            await self.maintain_automatic_reconnect(tv)
+        elif self.reconnect_enabled and bonded:
             if self.advertising != "reconnect" and not self.profile.encrypted_le:
                 await self.register()
                 await self.advertise("reconnect", 0 if self.auto_reconnect else self.reconnect_deadline)
@@ -1287,6 +1365,7 @@ class Controller:
     async def stop(self):
         self.auto_reconnect = False
         self.reconnect_deadline = 0
+        self.reset_auto_rearm()
         try:
             if self.pairing_mode:
                 await self.close_window("stopped")
