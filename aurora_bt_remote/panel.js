@@ -49,7 +49,7 @@ function render() {
   else if (status.phase === "confirmation") title = "Подтвердите совпадение кода";
   else if (visible) {
     title = "Готов к подключению";
-    hint = "На телевизоре откройте «Пульт и аксессуары» → «Добавить устройство» → Aurora TV Remote.";
+    hint = "На телевизоре откройте «Пульт и аксессуары» → «Добавить устройство» → Home Assistant.";
   } else if (tv?.connected) title = "Подключаем пульт…";
   else {
     title = "Ожидаем телевизор";
