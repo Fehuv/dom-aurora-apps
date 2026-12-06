@@ -206,6 +206,13 @@ def main():
     if (not re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", address)
             or not re.fullmatch(r"hci[0-9]+", adapter) or not 30 <= duration <= 300):
         raise ValueError("Configure target TV, adapter and duration")
+    mode = cfg.get("mode", "passive")
+    if mode == "classic_preflight":
+        from .classic_preflight import run
+        run(adapter, address)
+        return
+    if mode != "passive":
+        raise ValueError("Invalid monitor mode")
     monitor = Monitor(int(adapter[3:]), address)
     events = EventBuffer()
     stopped = False
