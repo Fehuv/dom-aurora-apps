@@ -875,6 +875,117 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.remote.ready_keys(await self.remote.find_tv())), 14)
 
 
+    async def test_switch_on_recovers_working_profile_without_interrupting_it(self):
+        self.setup_incoming()
+        await self.remote.find_tv()
+        for name in ("keyboard", "consumer"):
+            self.addCleanup(self.remote.profile.reports[name].acquire(TV_PATH).close)
+        self.remote.profile.encrypted_le = True
+        self.remote.stop = AsyncMock()
+        await self.remote.action("bluetooth", {"enabled": True})
+        self.remote.stop.assert_not_awaited()
+        self.assertTrue(self.remote.auto_reconnect)
+        self.assertTrue(self.remote.bluetooth_enabled)
+
+    async def test_switch_on_automatically_restarts_only_aurora_and_opens_visible_window(self):
+        self.setup_incoming()
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
+        self.remote.stop = AsyncMock()
+        self.remote.register = AsyncMock()
+        await self.remote.action("bluetooth", {"enabled": True})
+        self.remote.stop.assert_awaited_once()
+        self.remote.register.assert_awaited_once()
+        self.assertEqual(self.remote.pairing_mode, "recovery")
+        self.assertTrue(self.remote.advertisement.Discoverable)
+        self.assertTrue(self.remote.auto_reconnect)
+        self.assertTrue(self.remote.simple_mode)
+        self.assertEqual(self.remote.advertising, "recover")
+        await self.remote.close_window("operator_cancelled")
+        self.assertTrue(self.remote.auto_reconnect)
+
+    async def test_switch_on_without_saved_pair_opens_normal_visible_pairing(self):
+        self.setup_incoming()
+        self.remote.manager.call_get_managed_objects.return_value = {}
+        self.remote.stop = AsyncMock()
+        self.remote.register = AsyncMock()
+        await self.remote.action("bluetooth", {"enabled": True})
+        self.assertEqual(self.remote.pairing_mode, "incoming")
+        self.assertTrue(self.remote.advertisement.Discoverable)
+        await self.remote.close_window("operator_cancelled")
+
+    async def test_switch_on_temporarily_allows_pairing_and_restores_previous_policy(self):
+        self.setup_incoming()
+        policy = {"Pairable": Variant("b", False), "PairableTimeout": Variant("u", 0)}
+        async def set_property(interface, name, value):
+            self.assertEqual(interface, hid.ADAPTER)
+            policy[name] = value
+        self.remote.props.call_get = AsyncMock(side_effect=lambda _, name: policy[name])
+        self.remote.props.call_set = AsyncMock(side_effect=set_property)
+        await self.remote.prepare_pairable()
+        self.assertTrue(policy["Pairable"].value)
+        self.assertEqual(policy["PairableTimeout"].value, hid.PAIR_SECONDS)
+        await self.remote.release_pairable()
+        self.assertFalse(policy["Pairable"].value)
+        self.assertEqual(policy["PairableTimeout"].value, 0)
+        self.assertIsNone(self.remote.pairable_lease)
+        self.assertEqual([call.args[1] for call in self.remote.props.call_set.await_args_list],
+                         ["PairableTimeout", "Pairable", "Pairable", "PairableTimeout"])
+
+    async def test_simple_mode_refreshes_gatt_once_after_actual_disconnect(self):
+        self.setup_incoming()
+        self.remote.gatt = SimpleNamespace(
+            call_register_application=AsyncMock(), call_unregister_application=AsyncMock(),
+        )
+        self.remote.simple_mode = self.remote.auto_reconnect = True
+        await self.remote.find_tv()
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
+        await self.remote.maintain()
+        self.assertEqual(self.remote.advertising, "reconnect")
+        self.assertFalse(self.remote.refresh_pending)
+        self.remote.gatt.call_unregister_application.assert_awaited_once_with(hid.ROOT)
+        await self.remote.maintain()
+        self.remote.gatt.call_unregister_application.assert_awaited_once_with(hid.ROOT)
+        self.assertTrue((await self.remote.find_tv()).saved_le_pair)
+
+    async def test_expired_visible_window_restores_pairability_lease(self):
+        self.setup_incoming()
+        self.remote.manager.call_get_managed_objects.return_value = {}
+        policy = {"Pairable": Variant("b", False), "PairableTimeout": Variant("u", 0)}
+        self.remote.props.call_get = AsyncMock(side_effect=lambda _, name: policy[name])
+        async def change(interface, name, value):
+            policy[name] = value
+        self.remote.props.call_set = AsyncMock(side_effect=change)
+        await self.remote.prepare_pairable()
+        await self.remote.start_window(incoming=True)
+        self.remote.deadline = 0
+        await self.remote.maintain()
+        self.assertFalse(policy["Pairable"].value)
+        self.assertEqual(policy["PairableTimeout"].value, 0)
+        self.assertIsNone(self.remote.pairable_lease)
+        self.assertIsNone(self.remote.advertisement)
+
+    async def test_existing_pairability_policy_is_left_alone(self):
+        self.setup_incoming()
+        self.remote.props.call_set = AsyncMock()
+        await self.remote.prepare_pairable()
+        await self.remote.release_pairable()
+        self.remote.props.call_set.assert_not_awaited()
+
+    async def test_switch_off_does_not_forget_bond_and_clears_old_observation(self):
+        self.setup_incoming()
+        self.remote.auto_reconnect = True
+        self.remote.window_result = "window_expired"
+        await self.remote.action("bluetooth", {"enabled": False})
+        self.assertFalse(self.remote.bluetooth_enabled)
+        self.assertFalse(self.remote.auto_reconnect)
+        self.assertIsNone(self.remote.window_result)
+        self.assertIsNone(self.remote.recovery)
+        self.assertTrue(self.remote.manager.call_get_managed_objects.return_value[TV_PATH][hid.DEVICE]["Bonded"].value)
+        for data in ({}, {"enabled": 1}, {"enabled": True, "peer": OTHER_PATH}):
+            with self.assertRaises(ValueError):
+                await self.remote.action("bluetooth", data)
+
+
 class SettingsTests(unittest.TestCase):
     def test_power_requires_explicit_boolean_opt_in(self):
         with tempfile.TemporaryDirectory() as directory:

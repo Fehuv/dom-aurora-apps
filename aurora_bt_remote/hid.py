@@ -19,7 +19,7 @@ from .diagnostics import runtime_status
 from .hogp import CHARACTERISTIC, KEYS, ROOT, Profile, option, uuid
 
 
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 PAIR_SECONDS = 120
 CONFIRM_SECONDS = 30
 BOND_RECOVERY_SECONDS = 45
@@ -272,6 +272,8 @@ class Controller:
         self.refresh_pending = False
         self.error = None
         self.auto_reconnect = settings.auto_reconnect
+        self.simple_mode = settings.auto_reconnect
+        self.pairable_lease = None
         self.lock = asyncio.Lock()
         self.history = deque(maxlen=48)
         self.profile = Profile(self.accepts_peer, self.log)
@@ -292,6 +294,10 @@ class Controller:
     @property
     def reconnect_enabled(self):
         return self.auto_reconnect or self.reconnect_deadline > asyncio.get_running_loop().time()
+
+    @property
+    def bluetooth_enabled(self):
+        return bool(self.registered or self.reconnect_enabled or self.pairing_mode)
 
     @property
     def recovery_active(self):
@@ -763,6 +769,12 @@ class Controller:
             bus.unexport(ad.path)
 
     async def close_window(self, reason):
+        try:
+            await self._close_window(reason)
+        finally:
+            await self.release_pairable()
+
+    async def _close_window(self, reason):
         self.finish_confirmation(reason)
         self.deadline = 0
         self.pairing_mode = None
@@ -814,6 +826,80 @@ class Controller:
             self.reset_connection("window_start_failed")
             raise
         self.log(f"Pairing window opened: {mode}")
+
+    async def prepare_pairable(self):
+        """Only for an explicit user switch-on: bounded, adapter-wide permission.
+        Do not change global discoverability, adapter power, peers or trust.
+        BlueZ's timeout also limits the permission if this process crashes.
+        """
+        await self.release_pairable()
+        if self.pairable_lease is not None:
+            raise RuntimeError("Не удалось завершить предыдущее окно подключения")
+        if (await self.props.call_get(ADAPTER, "Pairable")).value:
+            return
+        previous = (await self.props.call_get(ADAPTER, "PairableTimeout")).value
+        self.pairable_lease = (previous, PAIR_SECONDS)
+        try:
+            await asyncio.wait_for(self.props.call_set(ADAPTER, "PairableTimeout", Variant("u", PAIR_SECONDS)), 5)
+            await asyncio.wait_for(self.props.call_set(ADAPTER, "Pairable", Variant("b", True)), 5)
+        except BaseException:
+            await self.release_pairable()
+            raise
+
+    async def release_pairable(self):
+        if self.pairable_lease is None:
+            return
+        previous, temporary = self.pairable_lease
+        try:
+            await asyncio.wait_for(self.connect(), 5)
+            current = (await asyncio.wait_for(self.props.call_get(ADAPTER, "PairableTimeout"), 5)).value
+            # Do not overwrite another client's subsequently changed timeout.
+            if current == temporary:
+                await asyncio.wait_for(self.props.call_set(ADAPTER, "Pairable", Variant("b", False)), 5)
+                await asyncio.wait_for(self.props.call_set(ADAPTER, "PairableTimeout", Variant("u", previous)), 5)
+            else:
+                self.log("Pairable lease superseded by another adapter policy")
+            self.pairable_lease = None
+        except Exception as exc:
+            self.log("Pairable lease cleanup pending: " + public_error(exc))
+
+    async def set_bluetooth(self, enabled):
+        """One user-facing switch; retain bonds and reset only Aurora's GATT."""
+        if type(enabled) is not bool:
+            raise ValueError("Ожидается логическое значение Bluetooth")
+        if not enabled:
+            await self.stop()
+            self.recovery = self.window_result = self.confirmation_result = None
+            self.error = None
+            return
+        self.require_target()
+        self.simple_mode = True
+        await self.connect()
+        tv = await self.find_tv()
+        if self.full_report_ready(self.ready_keys(tv)):
+            # An already working connection is never disturbed by a repeat ON.
+            self.auto_reconnect = True
+            self.recovery = self.window_result = self.confirmation_result = None
+            return
+        if self.pairing_mode and self.pair_seconds:
+            # Do not invalidate an outstanding confirmation or restart a live window.
+            self.auto_reconnect = True
+            return
+        await self.stop()
+        self.recovery = self.window_result = self.confirmation_result = None
+        self.recovery_attempts = 0
+        self.error = None
+        try:
+            self.auto_reconnect = True
+            await self.connect()
+            tv = await self.find_tv()
+            await self.register()
+            await self.prepare_pairable()
+            await self.arm_incoming(tv, "recovery" if tv and tv.bonded else "incoming")
+            self.log("Bluetooth switch enabled: visible connection window")
+        except BaseException:
+            await self.stop()
+            raise
 
     async def start_window(self, incoming=False):
         self.require_target()
@@ -1031,7 +1117,8 @@ class Controller:
                         "elapsed_seconds": int((attempt.ended or now) - attempt.started),
                         "remaining_seconds": math.ceil(max(0, attempt.deadline - now)) if self.recovery_active else 0}
         recovery["attempts"] = self.recovery_attempts
-        return {"bond_recovery": recovery, "passive_reconnect": passive}
+        return {"bond_recovery": recovery, "passive_reconnect": passive,
+                "bluetooth_enabled": self.bluetooth_enabled}
 
     def window_end_reason(self):
         if not self.pairing_mode:
@@ -1047,6 +1134,8 @@ class Controller:
         return None
 
     async def maintain(self):
+        if self.pairable_lease is not None and not self.pairing_mode:
+            await self.release_pairable()
         if reason := self.window_end_reason():
             await self.close_window(reason)
             return
@@ -1085,6 +1174,10 @@ class Controller:
                 self.reconnect_deadline = asyncio.get_running_loop().time() + PAIR_SECONDS
                 self.log("Selected LE HID lost; bounded reconnect armed")
         if self.reconnect_enabled and bonded:
+            if (self.simple_mode and self.auto_reconnect and not connected and self.refresh_pending
+                    and self.registered):
+                # Only once after a real disconnect; recheck peer before unregistering.
+                await self.refresh_profile(tv.path)
             if self.advertising != "reconnect" and not self.profile.encrypted_le:
                 await self.register()
                 await self.advertise("reconnect", 0 if self.auto_reconnect else self.reconnect_deadline)
@@ -1194,9 +1287,13 @@ class Controller:
     async def stop(self):
         self.auto_reconnect = False
         self.reconnect_deadline = 0
-        if self.pairing_mode:
-            await self.close_window("stopped")
-        self.reset_connection("stopped")
+        try:
+            if self.pairing_mode:
+                await self.close_window("stopped")
+            else:
+                await self.release_pairable()
+        finally:
+            self.reset_connection("stopped")
         self.log("HID stopped")
 
     async def action(self, action, data):
@@ -1206,7 +1303,11 @@ class Controller:
             self.confirm(data)
             return {"ok": True}
         async with self.lock:
-            if action == "register":
+            if action == "bluetooth":
+                if set(data) != {"enabled"}:
+                    raise ValueError("Нужно только поле enabled")
+                await self.set_bluetooth(data["enabled"])
+            elif action == "register":
                 await self.register()
             elif action == "connect":
                 self.require_target()

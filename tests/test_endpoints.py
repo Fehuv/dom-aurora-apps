@@ -94,6 +94,16 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.request("POST", f"/api/{action}", "{}", headers))[0], 200)
                 self.remote.action.assert_awaited_with(action, {})
 
+    async def test_bluetooth_switch_is_ingress_only_and_requires_boolean(self):
+        headers = {"Content-Type": "application/json", "X-Aurora-Action": "1"}
+        self.assertEqual((await self.request("POST", "/api/bluetooth", '{"enabled":true}', headers))[0], 403)
+        with patch.object(web, "SUPERVISOR_INGRESS", "127.0.0.1"):
+            for body in ('{}', '{"enabled":"true"}', '{"enabled":true,"peer":"other"}'):
+                self.assertEqual((await self.request("POST", "/api/bluetooth", body, headers))[0], 400)
+            self.remote.action.assert_not_called()
+            self.assertEqual((await self.request("POST", "/api/bluetooth", '{"enabled":true}', headers))[0], 200)
+            self.remote.action.assert_awaited_once_with("bluetooth", {"enabled": True})
+
     async def test_admin_can_see_the_last_recovery_result_during_a_bluez_outage(self):
         self.remote.status.side_effect = RuntimeError("BlueZ unavailable")
         self.remote.runtime = {}
