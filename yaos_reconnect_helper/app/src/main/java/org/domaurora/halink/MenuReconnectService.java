@@ -101,17 +101,27 @@ public final class MenuReconnectService extends AccessibilityService {
         if (running || prefs == null || !Prefs.menuEnabled(this)) return;
         long request = prefs.getLong("menu_request", 0);
         if (request <= prefs.getLong("menu_handled", 0)) return;
-        prefs.edit().putLong("menu_handled", request).apply();
         try {
             if (!selectedBondIsUnique()) {
+                if (prefs.getBoolean("menu_boot", false) && System.currentTimeMillis() - request < 60000) {
+                    main.postDelayed(start, 5000);
+                    return;
+                }
+                prefs.edit().putLong("menu_handled", request).apply();
                 finish("Нужна единственная сохранённая пара Home Assistant. Другие устройства не трогаю.");
                 return;
             }
             PowerManager power = getSystemService(PowerManager.class);
             if (power != null && !power.isInteractive()) {
+                if (prefs.getBoolean("menu_boot", false) && System.currentTimeMillis() - request < 60000) {
+                    main.postDelayed(start, 5000);
+                    return;
+                }
+                prefs.edit().putLong("menu_handled", request).apply();
                 finish("Экран выключен. Настройки не открываю.");
                 return;
             }
+            prefs.edit().putLong("menu_handled", request).apply();
             Intent intent = new Intent(Settings.ACTION_BLUETOOTH_SETTINGS);
             ActivityInfo target = intent.resolveActivityInfo(getPackageManager(), 0);
             if (target == null || target.applicationInfo == null || !target.exported
@@ -133,6 +143,7 @@ public final class MenuReconnectService extends AccessibilityService {
             startActivity(intent);
             main.postDelayed(tick, 700);
         } catch (RuntimeException e) {
+            prefs.edit().putLong("menu_handled", request).apply();
             finish("YaOS отклонила открытие настроек Bluetooth.");
         }
     }
