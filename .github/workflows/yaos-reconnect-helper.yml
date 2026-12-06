@@ -1,0 +1,46 @@
+name: YaOS reconnect helper APK
+
+on:
+  pull_request:
+    paths:
+      - 'yaos_reconnect_helper/**'
+      - '.github/workflows/yaos-reconnect-helper.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools"
+          log-accepted-android-sdk-licenses: "false"
+      - run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Test and build APK
+        run: gradle -p yaos_reconnect_helper --no-daemon testDebugUnitTest assembleDebug
+      - name: APK integrity
+        run: |
+          APK=yaos_reconnect_helper/app/build/outputs/apk/debug/app-debug.apk
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$APK"
+          cp "$APK" Home-Assistant-Link-0.2.1-debug.apk
+          sha256sum Home-Assistant-Link-0.2.1-debug.apk > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Home-Assistant-Link-0.2.1-debug
+          path: |
+            Home-Assistant-Link-0.2.1-debug.apk
+            SHA256SUMS.txt
+          if-no-files-found: error
