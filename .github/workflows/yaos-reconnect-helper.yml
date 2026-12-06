@@ -35,12 +35,12 @@ jobs:
           APK=yaos_reconnect_helper/app/build/outputs/apk/debug/app-debug.apk
           test -s "$APK"
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$APK"
-          cp "$APK" Home-Assistant-Link-0.1.1-debug.apk
-          sha256sum Home-Assistant-Link-0.1.1-debug.apk > SHA256SUMS.txt
+          cp "$APK" Home-Assistant-Link-0.2.0-debug.apk
+          sha256sum Home-Assistant-Link-0.2.0-debug.apk > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: Home-Assistant-Link-0.1.1-debug
+          name: Home-Assistant-Link-0.2.0-debug
           path: |
-            Home-Assistant-Link-0.1.1-debug.apk
+            Home-Assistant-Link-0.2.0-debug.apk
             SHA256SUMS.txt
           if-no-files-found: error
