@@ -40,6 +40,7 @@ public final class MainActivity extends Activity {
     private final List<BluetoothDevice> peers = new ArrayList<>();
     private TextView status;
     private TextView explanation;
+    private TextView accessDiagnostic;
     private Button selector;
     private Button toggle;
     private Button reload;
@@ -130,7 +131,7 @@ public final class MainActivity extends Activity {
         scroll.addView(layout, new ScrollView.LayoutParams(
             ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
 
-        layout.addView(label("Home Assistant Link", 32, TEXT));
+        layout.addView(label("Home Assistant Link · 0.2.1", 32, TEXT));
         explanation = label("Подключение сохранённого пульта Home Assistant", 19, MUTED);
         LinearLayout.LayoutParams explanationLp = new LinearLayout.LayoutParams(-1, -2);
         explanationLp.topMargin = dp(10);
@@ -151,6 +152,10 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(-1, -2);
         statusLp.topMargin = dp(24);
         layout.addView(status, statusLp);
+        accessDiagnostic = label("", 17, MUTED);
+        LinearLayout.LayoutParams diagLp = new LinearLayout.LayoutParams(-1, -2);
+        diagLp.topMargin = dp(12);
+        layout.addView(accessDiagnostic, diagLp);
         setContentView(scroll);
         reload();
         toggle.requestFocus();
@@ -279,13 +284,21 @@ public final class MainActivity extends Activity {
                 return;
             }
             if (!Prefs.menuAccess(this)) {
-                new AlertDialog.Builder(this).setTitle("Автоматическое подключение через меню YaOS")
-                    .setMessage("Разрешите специальную возможность Home Assistant Link. Она действует только при включённом автоподключении, распознаёт штатное меню Bluetooth и нажимает Home Assistant → Подключить. Не читает другие приложения, не удаляет пары и не вводит код. После выдачи разрешения вернитесь сюда и включите автоподключение.")
+                new AlertDialog.Builder(this).setTitle("Служба управления меню ещё не запущена")
+                    .setMessage(Prefs.menuDiagnostics(this) + "\n\nAndroid должен разрешить службу Home Assistant Link. Она ограничена штатным меню Bluetooth и сохранённым пультом. Если прошивка показывает запрет ограниченных настроек, приложение не может снять его самостоятельно. Используйте только штатные настройки Android.")
                     .setPositiveButton("Открыть настройки", (dialog, which) -> {
                         try {
                             startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
                         } catch (RuntimeException e) {
                             Prefs.status(this, "Откройте настройки ТВ → Специальные возможности → Home Assistant Link.");
+                            showStatus();
+                        }
+                    }).setNeutralButton("Настройки приложения", (dialog, which) -> {
+                        try {
+                            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:" + getPackageName())));
+                        } catch (RuntimeException e) {
+                            Prefs.status(this, "YaOS не предоставляет страницу приложения.");
                             showStatus();
                         }
                     }).setNegativeButton("Отмена", null).show();
@@ -305,13 +318,18 @@ public final class MainActivity extends Activity {
     private void showStatus() {
         boolean enabled = Prefs.menuEnabled(this);
         boolean granted = Prefs.granted(this);
+        boolean bound = Prefs.menuAccess(this);
+        Boolean configured = Prefs.menuConfigured(this);
         BluetoothDevice peer = selectedPeer();
+        accessDiagnostic.setText(Prefs.menuDiagnostics(this));
         explanation.setText(!granted
             ? "Разрешите Bluetooth. Затем выберите сохранённый пульт."
             : "Автоматически открывает штатное меню Bluetooth и подключает сохранённый Home Assistant при запуске ТВ.");
-        toggle.setText(enabled ? "Автоподключение: ВКЛ · Выключить"
+        toggle.setText(enabled ? (bound ? "Автоподключение: ВКЛ · Выключить" : "Служба недоступна · Выключить")
             : !granted ? "Разрешить Bluetooth"
-            : !Prefs.menuAccess(this) ? "Разрешить управление меню" : "Включить автоподключение");
+            : bound ? "Включить автоподключение"
+            : Boolean.TRUE.equals(configured) ? "Служба разрешена, но не запущена"
+            : "Разрешить управление меню");
         toggle.setEnabled(enabled || !granted || peer != null);
         selector.setEnabled(granted && !enabled && !peers.isEmpty());
         selector.setText(peer != null ? peerLabel(peer)
