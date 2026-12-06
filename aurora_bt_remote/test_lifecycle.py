@@ -972,6 +972,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.remote.advertising, "reconnect")
         self.assertEqual(first.Timeout, 0)
         self.assertFalse(first.Discoverable)
+        self.assertEqual((first.MinInterval, first.MaxInterval), (20, 30))
         await self.remote.maintain()
         self.remote.adv.call_register_advertisement.assert_awaited_once()
         objects[self.remote.adapter][hid.BLUEZ + ".LEAdvertisingManager1"]["ActiveInstances"] = Variant("y", 0)
@@ -989,6 +990,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_automatic_reconnect_rearms_with_backoff_without_rebuilding_gatt(self):
         self.setup_incoming()
+        self.remote.fast_reconnect_rejected = True
         self.remote.gatt = SimpleNamespace(
             call_register_application=AsyncMock(), call_unregister_application=AsyncMock(),
         )
@@ -1005,6 +1007,61 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.remote.auto_rearm_step, len(hid.AUTO_REARM_DELAYS) - 1)
         self.remote.gatt.call_unregister_application.assert_not_awaited()
         self.remote.agent_manager.call_register_agent.assert_not_awaited()
+
+    async def test_fast_reconnect_advertising_has_no_periodic_gap_or_pairing(self):
+        self.setup_incoming()
+        self.remote.simple_mode = self.remote.auto_reconnect = True
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
+        await self.remote.maintain()
+        first = self.remote.advertisement
+        self.assertIsInstance(first, hid.FastReconnectAdvertisement)
+        self.assertEqual((first.MinInterval, first.MaxInterval, first.Timeout), (20, 30, 0))
+        self.assertEqual(first.LocalName, "Home Assistant")
+        self.assertFalse(first.Discoverable)
+        self.remote.auto_retry_not_before = 0
+        self.remote.auto_rearm_at = asyncio.get_running_loop().time() - 500
+        await self.remote.maintain()
+        self.assertIs(self.remote.advertisement, first)
+        self.remote.adv.call_unregister_advertisement.assert_not_awaited()
+        self.remote.adv.call_register_advertisement.assert_awaited_once()
+        self.remote.agent_manager.call_register_agent.assert_not_awaited()
+        self.remote.props.call_get.assert_not_awaited()
+
+    async def test_fast_registration_refusal_falls_back_without_rebuilding_or_forgetting(self):
+        self.setup_incoming()
+        self.remote.gatt = SimpleNamespace(
+            call_register_application=AsyncMock(), call_unregister_application=AsyncMock(),
+        )
+        self.remote.simple_mode = self.remote.auto_reconnect = True
+        self.remote.manager.call_get_managed_objects.return_value[TV_PATH] = device(connected=False)
+        self.remote.adv.call_register_advertisement.side_effect = [
+            DBusError(hid.BLUEZ + ".Error.NotSupported", "unsupported interval"), None,
+        ]
+        await self.remote.maintain()
+        self.assertTrue(self.remote.fast_reconnect_rejected)
+        self.assertTrue(self.remote.registered)
+        self.assertTrue((await self.remote.find_tv()).saved_le_pair)
+        self.assertEqual(self.remote.adv.call_register_advertisement.await_count, 2)
+        self.assertNotIsInstance(self.remote.advertisement, hid.FastReconnectAdvertisement)
+        self.assertEqual(self.remote.advertisement.Timeout, 0)
+        self.assertFalse(self.remote.advertisement.Discoverable)
+        self.remote.gatt.call_unregister_application.assert_not_awaited()
+        self.remote.agent_manager.call_register_agent.assert_not_awaited()
+
+    async def test_fast_reconnect_refusal_rechecks_for_host_connection_before_fallback(self):
+        self.setup_incoming()
+        self.remote.simple_mode = self.remote.auto_reconnect = True
+        objects = self.remote.manager.call_get_managed_objects.return_value
+        objects[TV_PATH] = device(connected=False)
+        async def host_connects_then_rejects(*args):
+            objects[TV_PATH] = device()
+            raise DBusError(hid.BLUEZ + ".Error.NotSupported", "unsupported interval")
+        self.remote.adv.call_register_advertisement.side_effect = host_connects_then_rejects
+        await self.remote.maintain()
+        self.assertTrue(self.remote.fast_reconnect_rejected)
+        self.assertTrue((await self.remote.find_tv()).connected)
+        self.remote.adv.call_register_advertisement.assert_awaited_once()
+        self.assertTrue(self.remote.registered)
 
     async def test_automatic_reconnect_stale_le_channels_with_classic_link(self):
         self.setup_incoming()
@@ -1059,6 +1116,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_automatic_rearm_rechecks_peer_after_removing_old_advertisement(self):
         self.setup_incoming()
+        self.remote.fast_reconnect_rejected = True
         self.remote.simple_mode = self.remote.auto_reconnect = True
         objects = self.remote.manager.call_get_managed_objects.return_value
         objects[TV_PATH] = device(connected=False)
